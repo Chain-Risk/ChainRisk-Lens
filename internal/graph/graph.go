@@ -77,12 +77,18 @@ func New(document sbom.SBOM) (*Graph, error) {
 
 // Lookup returns the component identified by bomRef.
 func (graph *Graph) Lookup(bomRef string) (Node, bool) {
+	if graph == nil {
+		return Node{}, false
+	}
 	node, exists := graph.nodes[bomRef]
 	return node, exists
 }
 
 // DirectDependencies returns the components that bomRef directly depends on.
 func (graph *Graph) DirectDependencies(bomRef string) ([]Node, bool) {
+	if graph == nil {
+		return nil, false
+	}
 	if _, exists := graph.nodes[bomRef]; !exists {
 		return nil, false
 	}
@@ -91,6 +97,9 @@ func (graph *Graph) DirectDependencies(bomRef string) ([]Node, bool) {
 
 // DirectDependents returns the components that directly depend on bomRef.
 func (graph *Graph) DirectDependents(bomRef string) ([]Node, bool) {
+	if graph == nil {
+		return nil, false
+	}
 	if _, exists := graph.nodes[bomRef]; !exists {
 		return nil, false
 	}
@@ -99,6 +108,9 @@ func (graph *Graph) DirectDependents(bomRef string) ([]Node, bool) {
 
 // BlastRadius returns bomRef and all downstream dependents in breadth-first order.
 func (graph *Graph) BlastRadius(bomRef string) ([]Node, bool) {
+	if graph == nil {
+		return nil, false
+	}
 	start, exists := graph.nodes[bomRef]
 	if !exists {
 		return nil, false

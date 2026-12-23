@@ -1,0 +1,45 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - errorlint
+    - gosec
+    - depguard
+    - nolintlint
+  settings:
+    depguard:
+      rules:
+        zero-external-deps:
+          list-mode: strict
+          allow:
+            - $gostd
+            - github.com/Chain-Risk/chainrisk-lens
+          desc: "chainrisk-lens enforces zero external Go runtime dependencies"
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - gofumpt
+
+run:
+  timeout: 5m

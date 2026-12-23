@@ -23,14 +23,19 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v4 # pin via pinact
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v5 # pin via pinact
         with:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.mod
+
+      - name: Verify modules
+        run: go mod verify
 
       - name: Check formatting
         run: |
@@ -41,11 +46,60 @@ jobs:
             exit 1
           fi
 
-      - name: Run tests
-        run: go test ./...
-
       - name: Run static analysis
         run: go vet ./...
 
-      - name: Build
-        run: go build ./...
+      - name: Run tests with race detector and coverage
+        run: go test -race -cover ./...
+
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" ./...
+
+      - name: Cross-compile Windows amd64
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" ./...
+
+  lint:
+    name: Lint (golangci-lint)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4 # pin via pinact
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5 # pin via pinact
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7 # pin via pinact
+        with:
+          version: v2.1.6
+
+  govulncheck:
+    name: Vulnerability Scan (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4 # pin via pinact
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5 # pin via pinact
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
