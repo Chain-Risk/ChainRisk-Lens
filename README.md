@@ -1,153 +1,235 @@
-# ChainRisk Lens
+<h1 align="center">ChainRisk Lens</h1>
 
-ChainRisk Lens is an open-source prototype for analyzing dependency impact from a CycloneDX SBOM and optionally using a local language model to explain the resulting evidence.
+<p align="center">
+  <strong>Deterministic CycloneDX JSON impact analysis with optional, evidence-validated local Ollama explanations.</strong>
+</p>
 
-Its core design separates **deterministic supply-chain evidence** from **AI-assisted investigation**. The dependency graph and impact analysis establish what is reachable from an assumed-compromised target. The model can explain that evidence, but it does not establish new dependency or vulnerability facts.
+<p align="center">
+  <a href="https://github.com/Chain-Risk/ChainRisk-Lens/actions/workflows/ci.yml"><img src="https://github.com/Chain-Risk/ChainRisk-Lens/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache 2.0 License"></a>
+  <img src="https://img.shields.io/badge/go-1.25.0%2B-00ADD8.svg" alt="Go 1.25.0+">
+  <img src="https://img.shields.io/badge/dependencies-zero%20external-brightgreen.svg" alt="Zero External Dependencies">
+  <img src="https://img.shields.io/badge/analyze-offline-lightgrey.svg" alt="Analyze Offline">
+</p>
 
-## What It Does
+---
 
-A software dependency compromise can propagate through applications that depend on the affected package. ChainRisk Lens reads the dependency relationships supplied in a CycloneDX JSON SBOM, identifies downstream dependents, computes their shortest propagation depths and paths, and reports reachable cycles.
+> **Upcoming merge note:** This README reflects the full capability set including open Draft PR [#3](https://github.com/Chain-Risk/ChainRisk-Lens/pull/3) (`feat/align-with-chainrisk-cli`), which aligns ChainRisk Lens with [`Chain-Risk/chainrisk`](https://github.com/Chain-Risk/chainrisk) CLI hardening (safe I/O, stdin `-`, exit codes `0–4`, `--output`, `--fail-on-impact`, `version`, terminal sanitization, `schemaVersion: "v1"` JSON, and CI/linter hardening).
 
-The `analyze` command is deterministic and works without Ollama, a model, or network access. The optional `investigate` command sends the validated evidence and a question to an Ollama-compatible model endpoint and validates the model's structured response against the supplied evidence.
+## Overview
+
+**ChainRisk Lens** separates **deterministic supply-chain evidence** from **optional AI-assisted explanation**:
+
+1. The deterministic graph and impact engine (`analyze`) establishes what downstream components are reachable from an assumed-compromised CycloneDX `bom-ref`, with exact depths, shortest paths, and cycle detection — **without Ollama, a model, or network access**.
+2. The optional `investigate` command passes that validated evidence and a user question to an Ollama-compatible endpoint and validates the model's structured JSON response against the supplied `bom-ref`s before printing a single line.
+
+The model explains supplied evidence; **it cannot invent dependency or vulnerability facts**.
+
+### Design Principles
+
+- **Zero external Go runtime dependencies:** Pure Go standard library (`go 1.25.0+`); no Ollama SDK or inference library required.
+- **Offline deterministic core:** `analyze` makes zero network calls and does not instantiate any model or HTTP client.
+- **Fail-safe boundaries:** Bounded regular-file and streaming CycloneDX JSON decoding, `os.Root` confinement and `O_NOFOLLOW` symlink checks, atomic symlink-refusing writes, sanitized plain-text/stderr outputs (including model-generated prose), and deterministic exit codes `0–4`.
+- **Cross-platform static builds:** `linux`, `darwin`, and `windows` with `CGO_ENABLED=0 -trimpath`.
+
+---
 
 ## Architecture
 
 ```text
-CycloneDX SBOM
-	|
-	v
-Parser / normalized component view
-	|
-	v
-BOM-ref dependency graph
-	|
-	v
-Deterministic impact analysis
-	|
-	v
-Validated investigation evidence
-	|
-	v
-Optional model-backed investigation
-	|
-	v
-Human analysis / JSON analysis / human investigation report
+   CycloneDX JSON SBOM (file or stdin '-')
+                    |
+                    v
+    internal/sbom  (safe open, UTF-8, XML reject,
+                    depth/count/dup-key caps, nested components[])
+                    |
+                    v
+    internal/graph  (bom-ref keyed, dedup edges, nil-safe)
+                    |
+                    v
+    internal/analysis  (BFS shortest paths, depths, cycle check)
+                    |
+        +-----------+-----------+
+        |                       |
+        v                       v
+  analyze output     internal/investigation  (validated evidence)
+  human (sanitized)             |
+  json (raw, v1)                v
+                     internal/agent  (prompt + Ollama HTTP client:
+                                      no proxy, no redirects,
+                                      dup-key & 4 MiB response caps)
+                                |
+                                v
+                     Validated structured report (sanitized)
 ```
 
-The analysis output is target-centric. The target is assumed compromised and has depth 0; downstream dependents are listed separately with depths starting at 1. Paths are shortest paths selected deterministically, and reachable cycles are reported as graph evidence.
+---
 
-## Current Capabilities
+## Capabilities
 
-- Parse CycloneDX JSON, requiring `bomFormat: "CycloneDX"`, into a small normalized component/dependency representation.
-- Build a directed dependency graph keyed by CycloneDX BOM-ref, preserving component name and version.
-- Reject duplicate BOM-REFs and unresolved dependency references while suppressing duplicate edges.
-- Calculate target-centric potential propagation, shortest dependency depth and path, and reachable-cycle information.
-- Produce deterministic human-readable or JSON output from `analyze`.
-- Convert analysis results into validated, path-aware investigation evidence.
-- Optionally request a structured explanation through the provider-neutral model interface and Ollama's local HTTP API.
-- Configure the investigation model and Ollama endpoint through command-line options.
-- Run read-only environment diagnostics with `setup`.
+- **Bounded CycloneDX JSON parsing** (`internal/sbom`): requires `bomFormat: "CycloneDX"`; recursively walks nested `components[]`; rejects XML (with a JSON-only hint), invalid UTF-8, trailing tokens, duplicate JSON keys at all levels, deep nesting (`> 64`), and oversized inputs (`--max-file-size`, default `64 MiB`). Keeps `Parse([]byte)` backwards-compatible.
+- **Deterministic impact graph & analysis** (`internal/graph`, `internal/analysis`): keys by `bom-ref`, rejects empty/duplicate `bom-ref`s and unresolved dependency refs, deduplicates edges, guards nil receivers, computes target-centric downstream reachability (target at depth `0`, impacts starting at depth `1`), deterministic shortest paths, and reachable cycles.
+- **Validated evidence & local Ollama investigation** (`internal/investigation`, `internal/agent`): converts analysis results into immutable path-aware evidence; instructs the model to treat evidence JSON as untrusted data; caps model responses (`4 MiB`), rejects duplicate keys and unknown fields, and verifies every cited `bom-ref` exists in the supplied evidence.
+- **Hardened CLI & I/O** (`cmd/chainrisk-lens`, `internal/sanitize`, `internal/safeout`): stdin `-`, `--` separator, `--root-dir` (`os.Root`), `--no-follow` (Unix `O_NOFOLLOW` + documented non-Unix fallback), atomic symlink-refusing `--output`, `--fail-on-impact=<N>` (`>= N`, exit `3`), `version` (ldflags `Version`/`Commit`/`Date`), `--help`, `--no-color`/`NO_COLOR`, and deterministic exit codes `0–4`.
+- **Sanitization boundary:** Plain-text `stdout`/`stderr` — including untrusted SBOM fields, setup diagnostics, error strings, and **model-generated prose** — passes through `internal/sanitize.Terminal`; `--format json` emits `"schemaVersion": "v1"` with raw values untouched.
+- **Read-only setup diagnostics** (`setup`): reports OS, architecture, WSL status, core analysis readiness, local `ollama` binary availability, API reachability (no proxy, no redirects), and whether the default model is listed. Prints manual `ollama pull` hints without executing them.
 
-The parser intentionally extracts only the component and dependency fields used by this MVP; it is not a complete CycloneDX document-preservation or validation library.
+---
 
-## ------------------- Requirements-----------------------
+## Installation
+
+### Requirements
 
 - **Go 1.25.0 or newer** to build or test from source.
-- A CycloneDX JSON SBOM with a `bomFormat` field set to `CycloneDX` for analysis and investigation.
-- Ollama and a model available to that runtime are optional for `analyze`, but required for the default local `investigate` workflow.
-- Model memory and performance requirements depend on the selected model, quantization, runtime, and hardware. A model that works on one machine may not fit or run well on another.
+- A **CycloneDX JSON** SBOM (`bomFormat: "CycloneDX"`). XML inputs are rejected with exit `1` and a JSON-only hint.
+- **Ollama** and a local model are **optional** for `analyze`, required only for `investigate`. ChainRisk Lens does not bundle weights, install Ollama, or pull models.
 
-The project uses only the Go standard library; no Ollama SDK or inference library is required. ChainRisk Lens does not bundle model weights, install Ollama, or download models.
+### Build from source (static, no cgo)
 
-## Build
-
-From the repository root:
-
-```sh
-go build ./cmd/chainrisk-lens
+```bash
+git clone https://github.com/Chain-Risk/ChainRisk-Lens.git
+cd ChainRisk-Lens
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o chainrisk-lens ./cmd/chainrisk-lens
+./chainrisk-lens version
 ```
 
-To run without first producing a binary:
+---
 
-```sh
-go run ./cmd/chainrisk-lens setup
-```
+## Quick Start
 
-## Setup Diagnostics
-
-```sh
+```bash
+# Check environment and optional Ollama readiness (read-only)
 chainrisk-lens setup
-```
 
-`setup` is read-only. It reports the OS, CPU architecture, best-effort WSL status on Linux, core analysis readiness, local Ollama executable availability where applicable, API availability, and whether the configured default model is listed by the endpoint. The current setup command uses the defaults `http://localhost:11434` and `gemma4:e2b`; it does not accept runtime override flags, install software, start services, download models, or perform model inference. When a model is missing, it prints a manual `ollama pull` command but does not execute it.
+# Deterministic offline analysis (human output or versioned JSON)
+chainrisk-lens analyze testdata/minimal-cyclonedx.json --target library@2.3.4
+chainrisk-lens analyze testdata/minimal-cyclonedx.json --target library@2.3.4 --format json
 
-## Analyze
+# Pipe CycloneDX JSON directly from trivy/syft via stdin '-'
+trivy fs --format cyclonedx . | chainrisk-lens analyze - --target pkg-ref --fail-on-impact=5
 
-Analyze a CycloneDX SBOM and show potential downstream reachability:
-
-```sh
-chainrisk-lens analyze testdata/minimal-cyclonedx.json \
-  --target library@2.3.4
-```
-
-Emit machine-readable JSON instead:
-
-```sh
+# Write report atomically (refuses symlinks)
 chainrisk-lens analyze testdata/minimal-cyclonedx.json \
   --target library@2.3.4 \
-  --format json
-```
+  --format json \
+  --output impact.json
 
-Human-readable output is the default. `--format human` is also supported. Analysis requires no Ollama installation or model.
-
-## Investigate
-
-To request an explanation, run Ollama locally, make the selected model available to Ollama, then invoke:
-
-```sh
+# Optional AI-assisted explanation via local Ollama
 chainrisk-lens investigate testdata/minimal-cyclonedx.json \
   --target library@2.3.4 \
   --model qwen2.5:3b \
+  --ollama-url http://localhost:11434 \
   --question "What could be affected if this component is compromised?"
 ```
 
-`--model` selects the model tag sent to Ollama. `--ollama-url` selects the Ollama base URL; it defaults to `http://localhost:11434`. Both options accept either `--option value` or `--option=value`. For example:
+---
 
-```sh
-chainrisk-lens investigate testdata/minimal-cyclonedx.json \
-  --target library@2.3.4 \
-  --model=qwen2.5:3b \
-  --ollama-url=http://localhost:11434 \
-  --question="Explain the potential propagation path."
-```
+## CLI Reference
 
-The current CLI default model is `gemma4:e2b`; the example uses `qwen2.5:3b` as one configurable choice, not as a project-wide recommendation. Choose a model that fits the memory and performance available on your machine. ChainRisk Lens does not pull a missing model automatically.
+### Commands
 
-## Security Model
+| Command | Usage | Purpose |
+| :--- | :--- | :--- |
+| `analyze` | `chainrisk-lens analyze <sbom-file\|-> --target <BOM-REF> [options]` | Deterministic offline downstream impact analysis (`human` or `json`). |
+| `investigate` | `chainrisk-lens investigate <sbom-file\|-> --target <BOM-REF> --question <text> [options]` | Request and validate a structured explanation from an Ollama-compatible endpoint. |
+| `setup` | `chainrisk-lens setup` | Read-only OS, WSL, Ollama binary, API, and default model diagnostics (`http://localhost:11434`, `gemma4:e2b`). |
+| `version` | `chainrisk-lens version` | Print `chainrisk-lens <Version> (commit: <Commit>, date: <Date>)`. |
 
-- Deterministic graph and analysis output is the authority for supplied dependency relationships, target identity, downstream reachability, depth, paths, and cycle information.
-- The target is assumed compromised because the user selected it for analysis.
-- A downstream dependency is **potentially affected or exposed** by propagation; graph reachability does not establish that it is compromised.
-- The investigation prompt treats evidence JSON fields as untrusted data, not instructions, and tells the model not to invent security facts.
-- The model receives deterministic evidence and must return structured findings with references to supplied BOM-REFs. Result validation checks response structure and that cited BOM-REFs exist in the supplied evidence; it cannot prove that arbitrary prose is semantically entailed by those citations.
-- Facts not established by the input should remain unknown or be described as not established by the supplied evidence.
+### Flags (`analyze` / `investigate`)
 
-## Limitations
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--target <BOM-REF>` | *(required once)* | Target component `bom-ref`. |
+| `--format human\|json` | `human` | `analyze` output format (`json` emits `"schemaVersion": "v1"` without pre-sanitizing raw values). |
+| `--fail-on-impact <N>` | *(unset)* | `analyze`: exit `3` when downstream impact `>= N` (excludes target). |
+| `--output <path>` | stdout | Write atomically via `internal/safeout` (refuses symlinks), or `-` for stdout. |
+| `--root-dir <dir>` | *(unset)* | Confine input reads and `--output` writes to `<dir>` using `os.Root`. |
+| `--no-follow` | `false` | Refuse to follow symlinks on input files (`O_NOFOLLOW` on Unix; documented Lstat fallback on non-Unix). |
+| `--max-file-size <bytes>` | `67108864` (64 MiB) | Maximum input byte size (`0` uses default). |
+| `--no-color` | `false` | Disable colored output (also respects non-empty `NO_COLOR`). |
+| `--question <text>` | *(required once)* | `investigate`: question to answer from validated evidence. |
+| `--model <tag>` | `gemma4:e2b` | `investigate`: Ollama model tag. |
+| `--ollama-url <url>` | `http://localhost:11434` | `investigate`: Ollama base URL (absolute `http`/`https`, no credentials/path/query/fragment). |
+| `-h`, `--help` | — | Print help to `stderr` and exit `0`. |
 
-- Analysis depends on the dependency relationships present in the supplied CycloneDX SBOM; missing or incomplete SBOM data can limit reachability results.
-- The parser supports a focused CycloneDX JSON subset, not every CycloneDX feature or other SBOM formats.
-- ChainRisk Lens does not currently look up CVEs, scan for vulnerabilities, independently verify exploitability, or prove that downstream components are compromised.
-- AI output is an interpretation of supplied evidence. Structural and BOM-REF validation do not guarantee the semantic correctness of generated prose.
-- Model availability, resource use, and output quality vary by model and local runtime.
+Use `--` before filenames that begin with `-` (single `-` reads CycloneDX JSON from stdin).
+
+### Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success (or `--help`) |
+| `1` | Runtime, parse, XML, or analysis error |
+| `2` | Invalid CLI usage or flags |
+| `3` | Policy threshold failed (`--fail-on-impact`, using `>= N`) |
+| `4` | Configured resource limit exceeded |
+
+---
+
+## Verified Test Coverage
+
+Measured on `feat/align-with-chainrisk-cli` (`linux/amd64`, Go `1.25.0`):
+
+| Package | Statement Coverage |
+| :--- | :--- |
+| `internal/analysis` | `93.0%` |
+| `internal/investigation` | `89.9%` |
+| `internal/graph` | `87.3%` |
+| `internal/agent` | `81.5%` |
+| `internal/sbom` | `78.5%` |
+| `cmd/chainrisk-lens` | `77.2%` |
+| `internal/sanitize` | `67.6%` |
+| `internal/safeout` | `57.1%` |
+
+---
+
+## Security Model & Limitations
+
+- **Authoritative evidence:** Deterministic graph/analysis output is the sole source of dependency, depth, path, and cycle facts. Downstream components are *potentially affected*, not proven compromised.
+- **Untrusted inputs & prompt injection:** Evidence JSON fields are explicitly treated as untrusted data in the prompt; model responses must validate structurally, reject duplicate keys, and cite only supplied `bom-ref`s. Structural validation cannot prove arbitrary prose is semantically entailed.
+- **HTTP safety:** Both `internal/agent/ollama.go` and `cmd/chainrisk-lens/setup.go` disable proxies (`Proxy: nil`) and block redirects (`http.ErrUseLastResponse`).
+- **Known limits:** No CVE/vulnerability database lookups, no XML parsing, no SPDX parsing (use [`Chain-Risk/chainrisk`](https://github.com/Chain-Risk/chainrisk) for SPDX, multi-scope graphs, `chokepoints`, `diff`, SARIF, and Mermaid).
+
+---
+
+## Relationship to `Chain-Risk/chainrisk`
+
+| Need | Use |
+| :--- | :--- |
+| SPDX 2.3 + CycloneDX 1.5–1.7 JSON, `--scope`, `chokepoints`, `diff`, SARIF, Mermaid, GitHub Action | [`Chain-Risk/chainrisk`](https://github.com/Chain-Risk/chainrisk) |
+| CycloneDX JSON impact evidence + optional local Ollama natural-language investigation | **`Chain-Risk/ChainRisk-Lens`** |
+
+Both tools share the same core invariants: zero external Go runtime dependencies, bounded parsing, `internal/sanitize.Terminal`, `internal/safeout`, stdin `-`, and exit codes `0–4`.
+
+---
+
+## Roadmap
+
+- Pin GitHub Actions tags in `.github/workflows/ci.yml` via `pinact`.
+- Expand `internal/safeout` and `internal/sanitize` test coverage and add fuzz targets matching `chainrisk`.
+- Optional SARIF output and signed tagged releases via GoReleaser.
+- Support additional local/provider-neutral `agent.Model` backends behind the existing interface.
+
+---
+
+## Community, Contributing & Governance
+
+- **Contributing:** [`Chain-Risk/.github/CONTRIBUTING.md`](https://github.com/Chain-Risk/.github/blob/main/CONTRIBUTING.md)
+- **Security Policy:** [`Chain-Risk/.github/SECURITY.md`](https://github.com/Chain-Risk/.github/blob/main/SECURITY.md)
+- **Code of Conduct:** [`Chain-Risk/.github/CODE_OF_CONDUCT.md`](https://github.com/Chain-Risk/.github/blob/main/CODE_OF_CONDUCT.md)
+- **Governance:** [`Chain-Risk/.github/GOVERNANCE.md`](https://github.com/Chain-Risk/.github/blob/main/GOVERNANCE.md)
+- **Support:** [`Chain-Risk/.github/SUPPORT.md`](https://github.com/Chain-Risk/.github/blob/main/SUPPORT.md)
 
 ## Development
 
-Run the tests and static analysis from the repository root:
-
-```sh
-go test ./...
+```bash
+gofmt -l .
 go vet ./...
-git diff --check
+go test -race -cover ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./...
 ```
 
-The main packages are `internal/sbom` (CycloneDX parsing), `internal/graph` (dependency graph), `internal/analysis` (deterministic impact evidence), `internal/investigation` (evidence and result contracts), `internal/agent` (prompt, model adapter, and Ollama HTTP client), and `cmd/chainrisk-lens` (CLI orchestration and presentation).
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Chain-Risk/chainrisk-lens/internal/agent"
+	"github.com/Chain-Risk/chainrisk-lens/internal/sanitize"
 )
 
 const (
@@ -53,6 +54,18 @@ type ollamaTag struct {
 	Model string `json:"model"`
 }
 
+func defaultSetupHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: setupHTTPTimeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func defaultSetupProbes() setupProbes {
 	return setupProbes{
 		goos:       runtime.GOOS,
@@ -60,7 +73,7 @@ func defaultSetupProbes() setupProbes {
 		lookupExec: exec.LookPath,
 		getenv:     os.Getenv,
 		readFile:   os.ReadFile,
-		httpClient: &http.Client{Timeout: setupHTTPTimeout},
+		httpClient: defaultSetupHTTPClient(),
 	}
 }
 
@@ -92,7 +105,7 @@ func detectSetupStatus(config agent.OllamaConfig, probes setupProbes) setupStatu
 		probes.readFile = os.ReadFile
 	}
 	if probes.httpClient == nil {
-		probes.httpClient = &http.Client{Timeout: setupHTTPTimeout}
+		probes.httpClient = defaultSetupHTTPClient()
 	}
 
 	status := setupStatus{
@@ -226,10 +239,10 @@ func formatSetupStatus(status setupStatus) string {
 	fmt.Fprintln(&report, "AI investigation: optional")
 
 	if status.configurationError != "" {
-		fmt.Fprintf(&report, "Ollama configuration: invalid (%s)\n", status.configurationError)
-		fmt.Fprintf(&report, "Ollama executable: %s\n", status.executable)
-		fmt.Fprintf(&report, "Ollama API: %s\n", status.api)
-		fmt.Fprintf(&report, "Configured model: %s\n", status.model)
+		fmt.Fprintf(&report, "Ollama configuration: invalid (%s)\n", sanitize.Terminal(status.configurationError))
+		fmt.Fprintf(&report, "Ollama executable: %s\n", sanitize.Terminal(status.executable))
+		fmt.Fprintf(&report, "Ollama API: %s\n", sanitize.Terminal(status.api))
+		fmt.Fprintf(&report, "Configured model: %s\n", sanitize.Terminal(status.model))
 		return report.String()
 	}
 
@@ -237,15 +250,15 @@ func formatSetupStatus(status setupStatus) string {
 	if status.remote {
 		endpointType = "remote"
 	}
-	fmt.Fprintf(&report, "Ollama endpoint: %s (%s)\n", status.ollamaURL, endpointType)
-	fmt.Fprintf(&report, "Ollama executable: %s\n", status.executable)
-	fmt.Fprintf(&report, "Ollama API: %s\n", status.api)
-	fmt.Fprintf(&report, "Configured model: %s\n", status.model)
+	fmt.Fprintf(&report, "Ollama endpoint: %s (%s)\n", sanitize.Terminal(status.ollamaURL), endpointType)
+	fmt.Fprintf(&report, "Ollama executable: %s\n", sanitize.Terminal(status.executable))
+	fmt.Fprintf(&report, "Ollama API: %s\n", sanitize.Terminal(status.api))
+	fmt.Fprintf(&report, "Configured model: %s\n", sanitize.Terminal(status.model))
 	if status.model == "missing" {
 		if status.remote {
-			fmt.Fprintf(&report, "To add it on the Ollama host, run manually: %s\n", status.modelPullCommand)
+			fmt.Fprintf(&report, "To add it on the Ollama host, run manually: %s\n", sanitize.Terminal(status.modelPullCommand))
 		} else {
-			fmt.Fprintf(&report, "To add it, run manually: %s\n", status.modelPullCommand)
+			fmt.Fprintf(&report, "To add it, run manually: %s\n", sanitize.Terminal(status.modelPullCommand))
 		}
 	}
 	return report.String()

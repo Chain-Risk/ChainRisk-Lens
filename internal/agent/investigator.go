@@ -156,7 +156,16 @@ type modelEvidenceRef struct {
 	BOMRefs []string `json:"bomRefs"`
 }
 
+const maxModelResponseBytes = 4 << 20
+
 func decodeResult(responseText string) (investigation.Result, error) {
+	if len(responseText) > maxModelResponseBytes {
+		return investigation.Result{}, fmt.Errorf("response exceeds max %d bytes", maxModelResponseBytes)
+	}
+	if err := rejectDuplicateJSONKeys(responseText); err != nil {
+		return investigation.Result{}, err
+	}
+
 	decoder := json.NewDecoder(strings.NewReader(responseText))
 	decoder.DisallowUnknownFields()
 
@@ -207,4 +216,57 @@ func ensureJSONEOF(decoder *json.Decoder) error {
 		return fmt.Errorf("response has trailing data: %w", err)
 	}
 	return nil
+}
+
+func rejectDuplicateJSONKeys(s string) error {
+	dec := json.NewDecoder(strings.NewReader(s))
+	return walkRejectDupKeys(dec, 0)
+}
+
+func walkRejectDupKeys(dec *json.Decoder, depth int) error {
+	const maxDepth = 32
+	if depth > maxDepth {
+		return fmt.Errorf("response JSON nesting depth exceeds max %d", maxDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return fmt.Errorf("expected object key, got %T", kTok)
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate JSON key %q in model response", key)
+			}
+			seen[key] = struct{}{}
+			if err := walkRejectDupKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := walkRejectDupKeys(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
 }
