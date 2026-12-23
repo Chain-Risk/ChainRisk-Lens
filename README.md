@@ -140,14 +140,27 @@ The current CLI default model is `gemma4:e2b`; the example uses `qwen2.5:3b` as 
 - AI output is an interpretation of supplied evidence. Structural and BOM-REF validation do not guarantee the semantic correctness of generated prose.
 - Model availability, resource use, and output quality vary by model and local runtime.
 
+## Alignment with `chainrisk` CLI
+
+ChainRisk Lens shares the same security invariants as [`Chain-Risk/chainrisk`](https://github.com/Chain-Risk/chainrisk) (zero external Go runtime dependencies, bounded CycloneDX JSON parsing, offline `analyze`, and deterministic exit codes):
+
+- **Stdin & safe file I/O:** Pass `-` as `<sbom-file>` to read CycloneDX JSON from stdin, `--` before flag-shaped filenames, `--root-dir <dir>` (`os.Root` confinement), `--no-follow` (Unix `O_NOFOLLOW` / documented non-Unix fallback), and `--max-file-size <bytes>` (default `64 MiB`).
+- **Safe atomic writes:** Pass `--output <path>` on `analyze` or `investigate` to write via temp file + rename while refusing symlinks (`-` writes to stdout).
+- **Policy & metadata:** `analyze --fail-on-impact=<N>` exits `3` when downstream impact `>= N`; `version` prints ldflags `Version`/`Commit`/`Date`; `--format json` includes `"schemaVersion": "v1"` without pre-sanitizing raw strings.
+- **Terminal sanitization:** Plain-text stdout/stderr (including untrusted SBOM fields, setup diagnostics, and model-generated investigation prose) passes through `internal/sanitize.Terminal`; `--no-color` and `NO_COLOR` are honored.
+- **Exit codes:** `0` success, `1` runtime/parse/XML/analysis error, `2` invalid usage/flags, `3` policy failed, `4` resource limit exceeded.
+- **Scope difference:** Use `chainrisk` for SPDX 2.3 JSON, multi-scope graphs, `chokepoints`, `diff`, SARIF, and Mermaid. Use `chainrisk-lens` for CycloneDX JSON impact evidence with optional local Ollama explanations.
+
 ## Development
 
 Run the tests and static analysis from the repository root:
 
 ```sh
-go test ./...
+gofmt -l .
 go vet ./...
-git diff --check
+go test -race -cover ./...
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./...
 ```
 
-The main packages are `internal/sbom` (CycloneDX parsing), `internal/graph` (dependency graph), `internal/analysis` (deterministic impact evidence), `internal/investigation` (evidence and result contracts), `internal/agent` (prompt, model adapter, and Ollama HTTP client), and `cmd/chainrisk-lens` (CLI orchestration and presentation).
+The main packages are `internal/sbom` (bounded CycloneDX JSON parsing), `internal/graph` (dependency graph), `internal/analysis` (deterministic impact evidence), `internal/investigation` (evidence and result contracts), `internal/agent` (prompt, model adapter, and Ollama HTTP client), `internal/sanitize` (terminal escape stripping), `internal/safeout` (atomic symlink-refusing writes), and `cmd/chainrisk-lens` (CLI orchestration and presentation).

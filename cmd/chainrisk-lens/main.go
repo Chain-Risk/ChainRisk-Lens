@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,29 +10,82 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Chain-Risk/chainrisk-lens/internal/agent"
 	"github.com/Chain-Risk/chainrisk-lens/internal/analysis"
 	"github.com/Chain-Risk/chainrisk-lens/internal/graph"
 	"github.com/Chain-Risk/chainrisk-lens/internal/investigation"
+	"github.com/Chain-Risk/chainrisk-lens/internal/safeout"
+	"github.com/Chain-Risk/chainrisk-lens/internal/sanitize"
 	"github.com/Chain-Risk/chainrisk-lens/internal/sbom"
 )
 
+// Build metadata injected via -ldflags at release time.
+var (
+	Version = "dev"
+	Commit  = "none"
+	Date    = "unknown"
+)
+
+// Process exit codes aligned with chainrisk CLI.
 const (
+	ExitOK            = 0 // Success
+	ExitError         = 1 // Runtime, parse, or analysis error
+	ExitUsage         = 2 // Invalid CLI usage or flags
+	ExitPolicyFailed  = 3 // Policy threshold failed (--fail-on-impact >= N)
+	ExitLimitExceeded = 4 // Configured resource limit exceeded
+)
+
+var (
+	errUsage        = errors.New("invalid CLI usage")
+	errPolicyFailed = errors.New("policy check failed")
+	errShowHelp     = errors.New("help requested")
+)
+
+const (
+	schemaVersion        = "v1"
 	formatHuman          = "human"
 	formatJSON           = "json"
 	defaultOllamaBaseURL = "http://localhost:11434"
 	defaultOllamaModel   = "gemma4:e2b"
 )
 
+func usageErrorf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", errUsage, fmt.Sprintf(format, args...))
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	if err := execute(ctx, os.Args[1:], os.Stdout, os.Stderr, defaultInvestigatorFactory); err != nil {
-		stop()
-		os.Exit(1)
-	}
+	err := executeWithInput(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultInvestigatorFactory)
 	stop()
+	if err != nil {
+		os.Exit(exitCodeForError(err))
+	}
+}
+
+func exitCodeForError(err error) int {
+	switch {
+	case err == nil, errors.Is(err, errShowHelp):
+		return ExitOK
+	case errors.Is(err, errUsage):
+		return ExitUsage
+	case errors.Is(err, errPolicyFailed):
+		return ExitPolicyFailed
+	case errors.Is(err, sbom.ErrLimitExceeded):
+		return ExitLimitExceeded
+	default:
+		return ExitError
+	}
+}
+
+func isColorDisabled(flagNoColor bool) bool {
+	if flagNoColor {
+		return true
+	}
+	val, ok := os.LookupEnv("NO_COLOR")
+	return ok && val != ""
 }
 
 func run(args []string, output io.Writer) error {
@@ -45,9 +99,17 @@ func defaultOllamaConfig() agent.OllamaConfig {
 type investigatorFactory func(agent.OllamaConfig) (investigation.Investigator, error)
 
 func execute(ctx context.Context, args []string, output, errorOutput io.Writer, factory investigatorFactory) error {
-	err := runWithInvestigatorFactory(ctx, args, output, factory)
+	return executeWithInput(ctx, args, os.Stdin, output, errorOutput, factory)
+}
+
+func executeWithInput(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory investigatorFactory) error {
+	err := runWithIO(ctx, args, stdin, output, errorOutput, factory, defaultOllamaConfig(), defaultSetupProbes())
 	if err != nil {
-		fmt.Fprintln(errorOutput, "chainrisk-lens:", err)
+		if errors.Is(err, errShowHelp) {
+			writeHelp(errorOutput)
+			return nil
+		}
+		_, _ = fmt.Fprintln(errorOutput, "chainrisk-lens:", sanitize.Terminal(err.Error()))
 	}
 	return err
 }
@@ -57,35 +119,98 @@ func runWithInvestigatorFactory(ctx context.Context, args []string, output io.Wr
 }
 
 func runWithSetupDependencies(ctx context.Context, args []string, output io.Writer, factory investigatorFactory, config agent.OllamaConfig, probes setupProbes) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "setup":
-			return runSetup(args[1:], output, config, probes)
-		case "investigate":
-			return runInvestigate(ctx, args[1:], output, factory)
-		}
-	}
-	return runAnalyze(args, output)
+	return runWithIO(ctx, args, strings.NewReader(""), output, io.Discard, factory, config, probes)
 }
 
-func runAnalyze(args []string, output io.Writer) error {
+func runWithIO(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory investigatorFactory, config agent.OllamaConfig, probes setupProbes) error {
+	_ = errorOutput
+	if len(args) > 0 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			return errShowHelp
+		case "version":
+			if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
+				return errShowHelp
+			}
+			for _, a := range args[1:] {
+				if a == "--no-color" {
+					_ = isColorDisabled(true)
+					continue
+				}
+				return usageErrorf("unexpected argument %q", a)
+			}
+			_, err := fmt.Fprintf(output, "chainrisk-lens %s (commit: %s, date: %s)\n",
+				sanitize.Terminal(Version),
+				sanitize.Terminal(Commit),
+				sanitize.Terminal(Date),
+			)
+			return err
+		case "setup":
+			if len(args) > 1 && (args[1] == "-h" || args[1] == "--help") {
+				return errShowHelp
+			}
+			if err := runSetup(args[1:], output, config, probes); err != nil {
+				return usageErrorf("%s", err.Error())
+			}
+			return nil
+		case "investigate":
+			return runInvestigateWithIO(ctx, args[1:], stdin, output, factory)
+		}
+	}
+	return runAnalyzeWithIO(args, stdin, output)
+}
+
+type commonIOOptions struct {
+	rootDir      string
+	noFollow     bool
+	maxFileBytes int64
+	outputPath   string
+	noColor      bool
+}
+
+func (o commonIOOptions) parseOptions() sbom.ParseOptions {
+	po := sbom.DefaultParseOptions()
+	po.RootDir = o.rootDir
+	po.NoFollow = o.noFollow
+	if o.maxFileBytes > 0 {
+		po.MaxFileBytes = o.maxFileBytes
+	}
+	return po
+}
+
+func loadCycloneDX(path string, stdin io.Reader, opts commonIOOptions) (sbom.SBOM, error) {
+	po := opts.parseOptions()
+	if path == "-" {
+		return sbom.ParseReader(stdin, po)
+	}
+	return sbom.ParseFile(path, po)
+}
+
+func writeReportOutput(output io.Writer, data []byte, opts commonIOOptions) error {
+	if opts.outputPath == "" || opts.outputPath == "-" {
+		_, err := output.Write(data)
+		return err
+	}
+	if err := safeout.WriteFile(opts.outputPath, data, safeout.WriteOptions{RootDir: opts.rootDir, Perm: 0o600}); err != nil {
+		return fmt.Errorf("write output %s: %w", sanitize.Terminal(opts.outputPath), err)
+	}
+	return nil
+}
+
+func runAnalyzeWithIO(args []string, stdin io.Reader, output io.Writer) error {
 	if len(args) == 0 || args[0] != "analyze" {
-		return errors.New("usage: chainrisk-lens analyze <sbom-file> --target <BOM-REF> | investigate <sbom-file> --target <BOM-REF> --question <question> [--model <tag>] [--ollama-url <url>] | setup")
+		return usageErrorf("usage: chainrisk-lens analyze <sbom-file|-> --target <BOM-REF> | investigate <sbom-file|-> --target <BOM-REF> --question <question> [--model <tag>] [--ollama-url <url>] | setup | version")
 	}
 
-	sbomPath, targetBOMRef, outputFormat, err := parseAnalyzeArgs(args[1:])
+	opts, err := parseAnalyzeOptions(args[1:])
 	if err != nil {
 		return err
 	}
+	_ = isColorDisabled(opts.io.noColor)
 
-	data, err := os.ReadFile(sbomPath)
+	document, err := loadCycloneDX(opts.sbomPath, stdin, opts.io)
 	if err != nil {
-		return fmt.Errorf("read SBOM %q: %w", sbomPath, err)
-	}
-
-	document, err := sbom.Parse(data)
-	if err != nil {
-		return fmt.Errorf("parse SBOM %q: %w", sbomPath, err)
+		return fmt.Errorf("parse SBOM %s: %w", sanitize.Terminal(opts.sbomPath), err)
 	}
 
 	dependencyGraph, err := graph.New(document)
@@ -93,45 +218,52 @@ func runAnalyze(args []string, output io.Writer) error {
 		return fmt.Errorf("build dependency graph: %w", err)
 	}
 
-	result, err := analysis.Analyze(dependencyGraph, targetBOMRef)
+	result, err := analysis.Analyze(dependencyGraph, opts.targetBOMRef)
 	if err != nil {
-		return fmt.Errorf("analyze target %q: %w", targetBOMRef, err)
+		return fmt.Errorf("analyze target %s: %w", sanitize.Terminal(opts.targetBOMRef), err)
 	}
 
-	if outputFormat == formatJSON {
+	var data []byte
+	if opts.outputFormat == formatJSON {
 		report, err := formatJSONReport(result)
 		if err != nil {
 			return err
 		}
-		if err := json.NewEncoder(output).Encode(report); err != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(report); err != nil {
 			return fmt.Errorf("write analysis report: %w", err)
 		}
-		return nil
+		data = buf.Bytes()
+	} else {
+		report, err := formatReport(result)
+		if err != nil {
+			return err
+		}
+		data = []byte(report)
 	}
 
-	report, err := formatReport(result)
-	if err != nil {
-		return err
-	}
-	if _, err := io.WriteString(output, report); err != nil {
+	if err := writeReportOutput(output, data, opts.io); err != nil {
 		return fmt.Errorf("write analysis report: %w", err)
+	}
+
+	if opts.hasFailOnImpact && len(result.Impacts) >= opts.failOnImpact {
+		return fmt.Errorf("%w: downstream impact %d >= threshold %d", errPolicyFailed, len(result.Impacts), opts.failOnImpact)
 	}
 	return nil
 }
 
-func runInvestigate(ctx context.Context, args []string, output io.Writer, factory investigatorFactory) error {
+func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, output io.Writer, factory investigatorFactory) error {
 	options, err := parseInvestigateArgs(args)
 	if err != nil {
 		return err
 	}
+	_ = isColorDisabled(options.io.noColor)
 
-	data, err := os.ReadFile(options.sbomPath)
+	document, err := loadCycloneDX(options.sbomPath, stdin, options.io)
 	if err != nil {
-		return fmt.Errorf("read SBOM %q: %w", options.sbomPath, err)
-	}
-	document, err := sbom.Parse(data)
-	if err != nil {
-		return fmt.Errorf("parse SBOM %q: %w", options.sbomPath, err)
+		return fmt.Errorf("parse SBOM %s: %w", sanitize.Terminal(options.sbomPath), err)
 	}
 
 	dependencyGraph, err := graph.New(document)
@@ -140,7 +272,7 @@ func runInvestigate(ctx context.Context, args []string, output io.Writer, factor
 	}
 	analysisResult, err := analysis.Analyze(dependencyGraph, options.targetBOMRef)
 	if err != nil {
-		return fmt.Errorf("analyze target %q: %w", options.targetBOMRef, err)
+		return fmt.Errorf("analyze target %s: %w", sanitize.Terminal(options.targetBOMRef), err)
 	}
 	evidence, err := investigation.FromAnalysis(analysisResult)
 	if err != nil {
@@ -160,14 +292,14 @@ func runInvestigate(ctx context.Context, args []string, output io.Writer, factor
 	request := investigation.Request{Question: options.question}
 	result, err := investigator.Investigate(ctx, request, evidence)
 	if err != nil {
-		return fmt.Errorf("investigate target %q: %w", options.targetBOMRef, err)
+		return fmt.Errorf("investigate target %s: %w", sanitize.Terminal(options.targetBOMRef), err)
 	}
 	if err := result.Validate(evidence); err != nil {
 		return fmt.Errorf("validate investigation result: %w", err)
 	}
 
 	report := formatInvestigationReport(request, evidence.Target, result)
-	if _, err := io.WriteString(output, report); err != nil {
+	if err := writeReportOutput(output, []byte(report), options.io); err != nil {
 		return fmt.Errorf("write investigation report: %w", err)
 	}
 	return nil
@@ -181,139 +313,309 @@ func defaultInvestigatorFactory(config agent.OllamaConfig) (investigation.Invest
 	return agent.New(model)
 }
 
+type analyzeOptions struct {
+	sbomPath        string
+	targetBOMRef    string
+	outputFormat    string
+	hasFailOnImpact bool
+	failOnImpact    int
+	io              commonIOOptions
+}
+
 type investigateOptions struct {
 	sbomPath     string
 	targetBOMRef string
 	question     string
 	ollama       agent.OllamaConfig
+	io           commonIOOptions
+}
+
+func parseFlagValue(args []string, i int, name string, provided *bool, errMsg string) (string, int, error) {
+	arg := args[i]
+	if arg == name {
+		if *provided {
+			return "", i, usageErrorf("%s may only be specified once", name)
+		}
+		if i+1 >= len(args) {
+			return "", i, usageErrorf("%s", errMsg)
+		}
+		*provided = true
+		return args[i+1], i + 1, nil
+	}
+	val := strings.TrimPrefix(arg, name+"=")
+	if *provided {
+		return "", i, usageErrorf("%s may only be specified once", name)
+	}
+	*provided = true
+	return val, i, nil
+}
+
+func parseCommonIOFlag(args []string, i int, opts *commonIOOptions, seen map[string]bool) (bool, int, error) {
+	arg := args[i]
+	switch {
+	case arg == "--no-color":
+		opts.noColor = true
+		return true, i, nil
+	case arg == "--no-follow":
+		opts.noFollow = true
+		return true, i, nil
+	case arg == "--root-dir" || strings.HasPrefix(arg, "--root-dir="):
+		p := seen["root-dir"]
+		val, ni, err := parseFlagValue(args, i, "--root-dir", &p, "--root-dir requires a directory path")
+		if err != nil {
+			return true, ni, err
+		}
+		seen["root-dir"] = true
+		if val == "" {
+			return true, ni, usageErrorf("--root-dir requires a non-empty path")
+		}
+		opts.rootDir = val
+		return true, ni, nil
+	case arg == "--output" || strings.HasPrefix(arg, "--output="):
+		p := seen["output"]
+		val, ni, err := parseFlagValue(args, i, "--output", &p, "--output requires a file path or '-'")
+		if err != nil {
+			return true, ni, err
+		}
+		seen["output"] = true
+		if val == "" {
+			return true, ni, usageErrorf("--output requires a non-empty path")
+		}
+		opts.outputPath = val
+		return true, ni, nil
+	case arg == "--max-file-size" || strings.HasPrefix(arg, "--max-file-size="):
+		p := seen["max-file-size"]
+		val, ni, err := parseFlagValue(args, i, "--max-file-size", &p, "--max-file-size requires a byte count")
+		if err != nil {
+			return true, ni, err
+		}
+		seen["max-file-size"] = true
+		n, err := strconv.ParseInt(val, 10, 64)
+		if err != nil || n < 0 {
+			return true, ni, usageErrorf("--max-file-size must be a non-negative integer")
+		}
+		opts.maxFileBytes = n
+		return true, ni, nil
+	default:
+		return false, i, nil
+	}
 }
 
 func parseInvestigateArgs(args []string) (investigateOptions, error) {
 	options := investigateOptions{ollama: defaultOllamaConfig()}
-	targetProvided := false
-	questionProvided := false
-	modelProvided := false
-	ollamaURLProvided := false
+	seen := make(map[string]bool)
+	afterDash := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		switch {
-		case arg == "--target":
-			if targetProvided {
-				return investigateOptions{}, errors.New("--target may only be specified once")
+		if !afterDash {
+			if arg == "-h" || arg == "--help" {
+				return investigateOptions{}, errShowHelp
 			}
-			if i+1 >= len(args) || args[i+1] == "" {
-				return investigateOptions{}, errors.New("--target requires a BOM-REF")
+			if arg == "--" {
+				afterDash = true
+				continue
 			}
-			options.targetBOMRef = args[i+1]
-			targetProvided = true
-			i++
-		case strings.HasPrefix(arg, "--target="):
-			if targetProvided {
-				return investigateOptions{}, errors.New("--target may only be specified once")
+			if handled, ni, err := parseCommonIOFlag(args, i, &options.io, seen); handled {
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				i = ni
+				continue
 			}
-			options.targetBOMRef = strings.TrimPrefix(arg, "--target=")
-			if options.targetBOMRef == "" {
-				return investigateOptions{}, errors.New("--target requires a BOM-REF")
+			switch {
+			case arg == "--target" || strings.HasPrefix(arg, "--target="):
+				p := seen["target"]
+				val, ni, err := parseFlagValue(args, i, "--target", &p, "--target requires a BOM-REF")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["target"] = true
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--target requires a BOM-REF")
+				}
+				options.targetBOMRef = val
+				i = ni
+				continue
+			case arg == "--question" || strings.HasPrefix(arg, "--question="):
+				p := seen["question"]
+				val, ni, err := parseFlagValue(args, i, "--question", &p, "--question requires a non-empty question")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["question"] = true
+				if strings.TrimSpace(val) == "" {
+					return investigateOptions{}, usageErrorf("--question requires a non-empty question")
+				}
+				options.question = val
+				i = ni
+				continue
+			case arg == "--model" || strings.HasPrefix(arg, "--model="):
+				p := seen["model"]
+				val, ni, err := parseFlagValue(args, i, "--model", &p, "--model requires a non-empty model name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["model"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--model requires a non-empty model name")
+				}
+				options.ollama.Model = val
+				i = ni
+				continue
+			case arg == "--ollama-url" || strings.HasPrefix(arg, "--ollama-url="):
+				p := seen["ollama-url"]
+				val, ni, err := parseFlagValue(args, i, "--ollama-url", &p, "--ollama-url requires a non-empty URL")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["ollama-url"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--ollama-url requires a non-empty URL")
+				}
+				options.ollama.BaseURL = val
+				i = ni
+				continue
+			case arg != "-" && strings.HasPrefix(arg, "-"):
+				return investigateOptions{}, usageErrorf("unknown option %q", arg)
 			}
-			targetProvided = true
-		case arg == "--question":
-			if questionProvided {
-				return investigateOptions{}, errors.New("--question may only be specified once")
-			}
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return investigateOptions{}, errors.New("--question requires a non-empty question")
-			}
-			options.question = args[i+1]
-			questionProvided = true
-			i++
-		case strings.HasPrefix(arg, "--question="):
-			if questionProvided {
-				return investigateOptions{}, errors.New("--question may only be specified once")
-			}
-			options.question = strings.TrimPrefix(arg, "--question=")
-			if strings.TrimSpace(options.question) == "" {
-				return investigateOptions{}, errors.New("--question requires a non-empty question")
-			}
-			questionProvided = true
-		case arg == "--model":
-			if modelProvided {
-				return investigateOptions{}, errors.New("--model may only be specified once")
-			}
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return investigateOptions{}, errors.New("--model requires a non-empty model name")
-			}
-			options.ollama.Model = strings.TrimSpace(args[i+1])
-			modelProvided = true
-			i++
-		case strings.HasPrefix(arg, "--model="):
-			if modelProvided {
-				return investigateOptions{}, errors.New("--model may only be specified once")
-			}
-			options.ollama.Model = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
-			if options.ollama.Model == "" {
-				return investigateOptions{}, errors.New("--model requires a non-empty model name")
-			}
-			modelProvided = true
-		case arg == "--ollama-url":
-			if ollamaURLProvided {
-				return investigateOptions{}, errors.New("--ollama-url may only be specified once")
-			}
-			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return investigateOptions{}, errors.New("--ollama-url requires a non-empty URL")
-			}
-			options.ollama.BaseURL = strings.TrimSpace(args[i+1])
-			ollamaURLProvided = true
-			i++
-		case strings.HasPrefix(arg, "--ollama-url="):
-			if ollamaURLProvided {
-				return investigateOptions{}, errors.New("--ollama-url may only be specified once")
-			}
-			options.ollama.BaseURL = strings.TrimSpace(strings.TrimPrefix(arg, "--ollama-url="))
-			if options.ollama.BaseURL == "" {
-				return investigateOptions{}, errors.New("--ollama-url requires a non-empty URL")
-			}
-			ollamaURLProvided = true
-		case strings.HasPrefix(arg, "-"):
-			return investigateOptions{}, fmt.Errorf("unknown option %q", arg)
-		default:
-			if options.sbomPath != "" {
-				return investigateOptions{}, fmt.Errorf("unexpected argument %q", arg)
-			}
-			options.sbomPath = arg
 		}
+
+		if options.sbomPath != "" {
+			return investigateOptions{}, usageErrorf("unexpected argument %q", arg)
+		}
+		options.sbomPath = arg
 	}
 
 	if options.sbomPath == "" {
-		return investigateOptions{}, errors.New("missing SBOM file path")
+		return investigateOptions{}, usageErrorf("missing SBOM file path")
 	}
-	if !targetProvided {
-		return investigateOptions{}, errors.New("missing required --target <BOM-REF>")
+	if !seen["target"] {
+		return investigateOptions{}, usageErrorf("missing required --target <BOM-REF>")
 	}
-	if !questionProvided {
-		return investigateOptions{}, errors.New("missing required --question <question>")
+	if !seen["question"] {
+		return investigateOptions{}, usageErrorf("missing required --question <question>")
 	}
 	return options, nil
+}
+
+func parseAnalyzeArgs(args []string) (string, string, string, error) {
+	opts, err := parseAnalyzeOptions(args)
+	if err != nil {
+		return "", "", "", err
+	}
+	return opts.sbomPath, opts.targetBOMRef, opts.outputFormat, nil
+}
+
+func parseAnalyzeOptions(args []string) (analyzeOptions, error) {
+	opts := analyzeOptions{outputFormat: formatHuman}
+	seen := make(map[string]bool)
+	afterDash := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterDash {
+			if arg == "-h" || arg == "--help" {
+				return analyzeOptions{}, errShowHelp
+			}
+			if arg == "--" {
+				afterDash = true
+				continue
+			}
+			if handled, ni, err := parseCommonIOFlag(args, i, &opts.io, seen); handled {
+				if err != nil {
+					return analyzeOptions{}, err
+				}
+				i = ni
+				continue
+			}
+			switch {
+			case arg == "--target" || strings.HasPrefix(arg, "--target="):
+				p := seen["target"]
+				val, ni, err := parseFlagValue(args, i, "--target", &p, "--target requires a BOM-REF")
+				if err != nil {
+					return analyzeOptions{}, err
+				}
+				seen["target"] = true
+				if val == "" {
+					return analyzeOptions{}, usageErrorf("--target requires a BOM-REF")
+				}
+				opts.targetBOMRef = val
+				i = ni
+				continue
+			case arg == "--format" || strings.HasPrefix(arg, "--format="):
+				p := seen["format"]
+				val, ni, err := parseFlagValue(args, i, "--format", &p, "--format requires a value: human or json")
+				if err != nil {
+					return analyzeOptions{}, err
+				}
+				seen["format"] = true
+				if val == "" {
+					return analyzeOptions{}, usageErrorf("--format requires a value: human or json")
+				}
+				opts.outputFormat = val
+				i = ni
+				continue
+			case arg == "--fail-on-impact" || strings.HasPrefix(arg, "--fail-on-impact="):
+				p := seen["fail-on-impact"]
+				val, ni, err := parseFlagValue(args, i, "--fail-on-impact", &p, "--fail-on-impact requires an integer >= 0")
+				if err != nil {
+					return analyzeOptions{}, err
+				}
+				seen["fail-on-impact"] = true
+				n, err := strconv.Atoi(val)
+				if err != nil || n < 0 {
+					return analyzeOptions{}, usageErrorf("--fail-on-impact must be an integer >= 0")
+				}
+				opts.hasFailOnImpact = true
+				opts.failOnImpact = n
+				i = ni
+				continue
+			case arg != "-" && strings.HasPrefix(arg, "-"):
+				return analyzeOptions{}, usageErrorf("unknown option %q", arg)
+			}
+		}
+
+		if opts.sbomPath != "" {
+			return analyzeOptions{}, usageErrorf("unexpected argument %q", arg)
+		}
+		opts.sbomPath = arg
+	}
+
+	if opts.sbomPath == "" {
+		return analyzeOptions{}, usageErrorf("missing SBOM file path")
+	}
+	if !seen["target"] {
+		return analyzeOptions{}, usageErrorf("missing required --target <BOM-REF>")
+	}
+	if opts.outputFormat != formatHuman && opts.outputFormat != formatJSON {
+		return analyzeOptions{}, usageErrorf("unsupported output format %q (want human or json)", opts.outputFormat)
+	}
+	return opts, nil
 }
 
 func formatInvestigationReport(request investigation.Request, target investigation.Component, result investigation.Result) string {
 	var report strings.Builder
 	fmt.Fprintln(&report, "Investigation")
-	fmt.Fprintf(&report, "Question: %s\n\n", request.Question)
+	fmt.Fprintf(&report, "Question: %s\n\n", sanitize.Terminal(request.Question))
 	fmt.Fprintln(&report, "Compromised Target:")
-	fmt.Fprintf(&report, "  %s %s\n\n", target.BOMRef, investigationComponentLabel(target))
+	fmt.Fprintf(&report, "  %s %s\n\n", sanitize.Terminal(target.BOMRef), sanitize.Terminal(investigationComponentLabel(target)))
 	fmt.Fprintln(&report, "Summary:")
-	fmt.Fprintf(&report, "  %s\n\n", result.Summary)
+	fmt.Fprintf(&report, "  %s\n\n", sanitize.Terminal(result.Summary))
 
 	fmt.Fprintln(&report, "Findings:")
 	if len(result.Findings) == 0 {
 		fmt.Fprintln(&report, "  None.")
 	} else {
 		for index, finding := range result.Findings {
-			fmt.Fprintf(&report, "  %d. %s\n", index+1, finding.Statement)
+			fmt.Fprintf(&report, "  %d. %s\n", index+1, sanitize.Terminal(finding.Statement))
 			var bomRefs []string
 			for _, evidenceRef := range finding.Evidence {
-				bomRefs = append(bomRefs, evidenceRef.BOMRefs...)
+				for _, ref := range evidenceRef.BOMRefs {
+					bomRefs = append(bomRefs, sanitize.Terminal(ref))
+				}
 			}
 			fmt.Fprintf(&report, "     Evidence: %s\n", strings.Join(bomRefs, ", "))
 		}
@@ -334,7 +636,7 @@ func writeReportList(report *strings.Builder, items []string) {
 		return
 	}
 	for _, item := range items {
-		fmt.Fprintf(report, "  - %s\n", item)
+		fmt.Fprintf(report, "  - %s\n", sanitize.Terminal(item))
 	}
 }
 
@@ -351,81 +653,12 @@ func investigationComponentLabel(component investigation.Component) string {
 	}
 }
 
-func parseAnalyzeArgs(args []string) (string, string, string, error) {
-	var sbomPath string
-	var targetBOMRef string
-	outputFormat := formatHuman
-	targetProvided := false
-	formatProvided := false
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--target":
-			if targetProvided {
-				return "", "", "", errors.New("--target may only be specified once")
-			}
-			if i+1 >= len(args) || args[i+1] == "" {
-				return "", "", "", errors.New("--target requires a BOM-REF")
-			}
-			targetBOMRef = args[i+1]
-			targetProvided = true
-			i++
-		case strings.HasPrefix(arg, "--target="):
-			if targetProvided {
-				return "", "", "", errors.New("--target may only be specified once")
-			}
-			targetBOMRef = strings.TrimPrefix(arg, "--target=")
-			if targetBOMRef == "" {
-				return "", "", "", errors.New("--target requires a BOM-REF")
-			}
-			targetProvided = true
-		case arg == "--format":
-			if formatProvided {
-				return "", "", "", errors.New("--format may only be specified once")
-			}
-			if i+1 >= len(args) || args[i+1] == "" {
-				return "", "", "", errors.New("--format requires a value: human or json")
-			}
-			outputFormat = args[i+1]
-			formatProvided = true
-			i++
-		case strings.HasPrefix(arg, "--format="):
-			if formatProvided {
-				return "", "", "", errors.New("--format may only be specified once")
-			}
-			outputFormat = strings.TrimPrefix(arg, "--format=")
-			if outputFormat == "" {
-				return "", "", "", errors.New("--format requires a value: human or json")
-			}
-			formatProvided = true
-		case strings.HasPrefix(arg, "-"):
-			return "", "", "", fmt.Errorf("unknown option %q", arg)
-		default:
-			if sbomPath != "" {
-				return "", "", "", fmt.Errorf("unexpected argument %q", arg)
-			}
-			sbomPath = arg
-		}
-	}
-
-	if sbomPath == "" {
-		return "", "", "", errors.New("missing SBOM file path")
-	}
-	if !targetProvided {
-		return "", "", "", errors.New("missing required --target <BOM-REF>")
-	}
-	if outputFormat != formatHuman && outputFormat != formatJSON {
-		return "", "", "", fmt.Errorf("unsupported output format %q (want human or json)", outputFormat)
-	}
-	return sbomPath, targetBOMRef, outputFormat, nil
-}
-
 type jsonReport struct {
-	Target   jsonComponent `json:"target"`
-	Impacts  []jsonImpact  `json:"impacts"`
-	MaxDepth int           `json:"maxDepth"`
-	Cycle    bool          `json:"cycle"`
+	SchemaVersion string        `json:"schemaVersion"`
+	Target        jsonComponent `json:"target"`
+	Impacts       []jsonImpact  `json:"impacts"`
+	MaxDepth      int           `json:"maxDepth"`
+	Cycle         bool          `json:"cycle"`
 }
 
 type jsonComponent struct {
@@ -444,6 +677,7 @@ type jsonImpact struct {
 
 func formatJSONReport(result analysis.Analysis) (jsonReport, error) {
 	report := jsonReport{
+		SchemaVersion: schemaVersion,
 		Target: jsonComponent{
 			BOMRef:  result.Target.BOMRef,
 			Name:    result.Target.Name,
@@ -480,9 +714,9 @@ func formatReport(result analysis.Analysis) (string, error) {
 	fmt.Fprintln(&report, "ChainRisk Lens - Security Impact Analysis")
 	fmt.Fprintln(&report)
 	fmt.Fprintln(&report, "Compromised Target")
-	fmt.Fprintf(&report, "  Name: %s\n", result.Target.Name)
-	fmt.Fprintf(&report, "  Version: %s\n", result.Target.Version)
-	fmt.Fprintf(&report, "  BOM Ref: %s\n", result.Target.BOMRef)
+	fmt.Fprintf(&report, "  Name: %s\n", sanitize.Terminal(result.Target.Name))
+	fmt.Fprintf(&report, "  Version: %s\n", sanitize.Terminal(result.Target.Version))
+	fmt.Fprintf(&report, "  BOM Ref: %s\n", sanitize.Terminal(result.Target.BOMRef))
 	fmt.Fprintln(&report)
 
 	fmt.Fprintln(&report, "Potential Impact")
@@ -524,11 +758,11 @@ func formatReport(result analysis.Analysis) (string, error) {
 		}
 		pathLabels := make([]string, len(path))
 		for i, node := range path {
-			pathLabels[i] = componentLabel(node)
+			pathLabels[i] = sanitize.Terminal(componentLabel(node))
 		}
 
-		fmt.Fprintf(&report, "    %s\n", componentLabel(impact.Node))
-		fmt.Fprintf(&report, "      BOM Ref: %s\n", impact.Node.BOMRef)
+		fmt.Fprintf(&report, "    %s\n", sanitize.Terminal(componentLabel(impact.Node)))
+		fmt.Fprintf(&report, "      BOM Ref: %s\n", sanitize.Terminal(impact.Node.BOMRef))
 		fmt.Fprintf(&report, "      Path: %s\n", strings.Join(pathLabels, " -> "))
 	}
 
@@ -557,4 +791,37 @@ func componentLabel(node graph.Node) string {
 	default:
 		return node.Name + "@" + node.Version
 	}
+}
+
+func writeHelp(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  chainrisk-lens analyze <sbom-file|-> --target <BOM-REF> [options]
+  chainrisk-lens investigate <sbom-file|-> --target <BOM-REF> --question <question> [options]
+  chainrisk-lens setup
+  chainrisk-lens version
+
+Options (analyze / investigate):
+  --target=<BOM-REF>       Target component BOM-REF (required once)
+  --format=<human|json>    Output format for analyze (default: human; json uses schemaVersion "v1")
+  --fail-on-impact=<N>     Exit 3 when downstream impact >= N (analyze only)
+  --output=<path>          Write report atomically to <path> (refuses symlinks), or '-' for stdout
+  --root-dir=<dir>         Confine input/output paths to <dir> (relative path required)
+  --no-follow              Refuse to follow symlinks on input files
+  --max-file-size=<bytes>  Maximum input size in bytes (default: 67108864 / 64 MiB)
+  --no-color               Disable colored output (also respects NO_COLOR)
+  --question=<text>        Investigation question (investigate only; required once)
+  --model=<tag>            Ollama model tag (investigate only)
+  --ollama-url=<url>       Ollama base URL (investigate only)
+  -h, --help               Show help
+
+Input:
+  Use '-' to read CycloneDX JSON from stdin. Use '--' before flag-shaped filenames.
+
+Exit Codes:
+  0  Success
+  1  Runtime, parse, XML, or analysis error
+  2  Invalid usage or flags
+  3  Policy threshold failed (--fail-on-impact uses >= N)
+  4  Configured resource limit exceeded
+`)
 }
