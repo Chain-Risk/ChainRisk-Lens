@@ -148,7 +148,7 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 		return "", fmt.Errorf("read Ollama chat response: %w", err)
 	}
 	if len(body) > maxOllamaResponse {
-		return "", fmt.Errorf("Ollama chat response exceeds %d bytes", maxOllamaResponse)
+		return "", fmt.Errorf("ollama chat response exceeds %d bytes", maxOllamaResponse)
 	}
 
 	var envelope ollamaChatResponse
@@ -156,7 +156,7 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 		return "", fmt.Errorf("decode Ollama chat response: %w", err)
 	}
 	if envelope.Message == nil || envelope.Message.Content == nil || strings.TrimSpace(*envelope.Message.Content) == "" {
-		return "", errors.New("Ollama chat response is missing message.content")
+		return "", errors.New("ollama chat response is missing message.content")
 	}
 	return *envelope.Message.Content, nil
 }
@@ -167,10 +167,10 @@ func ollamaChatEndpoint(baseURL string) (string, error) {
 		return "", fmt.Errorf("parse Ollama base URL: %w", err)
 	}
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Opaque != "" || parsed.Host == "" {
-		return "", errors.New("Ollama base URL must be an absolute http or https URL")
+		return "", errors.New("ollama base URL must be an absolute http or https URL")
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return "", errors.New("Ollama base URL must not contain credentials, a path, query, or fragment")
+		return "", errors.New("ollama base URL must not contain credentials, a path, query, or fragment")
 	}
 
 	return strings.TrimRight(parsed.String(), "/") + "/api/chat", nil

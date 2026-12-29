@@ -151,8 +151,11 @@ func TestAnalyze(t *testing.T) {
 func TestAnalyzeDeterministic(t *testing.T) {
 	components := []string{"target", "A", "B", "C", "leaf"}
 	edges := []propagationEdge{
-		{"target", "B"}, {"target", "A"},
-		{"B", "C"}, {"A", "C"}, {"C", "leaf"},
+		{"target", "B"},
+		{"target", "A"},
+		{"B", "C"},
+		{"A", "C"},
+		{"C", "leaf"},
 	}
 
 	firstGraph, err := dependencygraph.New(makeSBOM(components, edges))
