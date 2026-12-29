@@ -58,11 +58,11 @@ func TestCLIAlignmentExitCodesStdinOutputAndSanitization(t *testing.T) {
 	// Stdin "-" succeeds on valid CycloneDX JSON and emits schemaVersion v1 in JSON mode.
 	stdout.Reset()
 	stderr.Reset()
-	if err := executeWithInput(context.Background(), []string{"analyze", "-", "--target=library@2.3.4", "--format=json"}, bytes.NewReader(sample), &stdout, &stderr, defaultInvestigatorFactory); err != nil {
+	if err = executeWithInput(context.Background(), []string{"analyze", "-", "--target=library@2.3.4", "--format=json"}, bytes.NewReader(sample), &stdout, &stderr, defaultInvestigatorFactory); err != nil {
 		t.Fatalf("stdin json analyze error = %v", err)
 	}
 	var report jsonReport
-	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+	if err = json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatal(err)
 	}
 	if report.SchemaVersion != "v1" {

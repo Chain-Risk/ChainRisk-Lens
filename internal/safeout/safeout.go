@@ -47,15 +47,15 @@ func WriteFile(path string, data []byte, opts WriteOptions) error {
 		}
 		defer func() { _ = root.Close() }()
 
-		if info, err := root.Lstat(cleanRel); err == nil {
+		if info, statErr := root.Lstat(cleanRel); statErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("refusing to overwrite symlink %q", path)
 			}
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("refusing to overwrite non-regular file %q", path)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 
 		absRoot, err := filepath.Abs(opts.RootDir)
@@ -68,9 +68,9 @@ func WriteFile(path string, data []byte, opts WriteOptions) error {
 		}
 		parentRel := filepath.Dir(cleanRel)
 		if parentRel != "." {
-			pinfo, err := root.Lstat(parentRel)
-			if err != nil {
-				return err
+			pinfo, statErr := root.Lstat(parentRel)
+			if statErr != nil {
+				return statErr
 			}
 			if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
 				return fmt.Errorf("output parent %q must be a real directory within root", parentRel)

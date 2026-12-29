@@ -164,7 +164,7 @@ func detectSetupStatus(config agent.OllamaConfig, probes setupProbes) setupStatu
 		status.model = "unknown (API unavailable)"
 		return status
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		status.api = fmt.Sprintf("unavailable (HTTP %d)", response.StatusCode)
 		status.model = "unknown (API unavailable)"

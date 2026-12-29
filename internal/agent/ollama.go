@@ -81,7 +81,7 @@ func NewOllamaModel(config OllamaConfig) (*OllamaModel, error) {
 
 	modelName := strings.TrimSpace(config.Model)
 	if modelName == "" {
-		return nil, errors.New("Ollama model name is empty")
+		return nil, errors.New("ollama model name is empty")
 	}
 
 	timeout := config.Timeout
@@ -89,7 +89,7 @@ func NewOllamaModel(config OllamaConfig) (*OllamaModel, error) {
 		timeout = defaultOllamaTimeout
 	}
 	if timeout < 0 {
-		return nil, errors.New("Ollama timeout must be positive")
+		return nil, errors.New("ollama timeout must be positive")
 	}
 
 	return &OllamaModel{
@@ -133,14 +133,14 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("send Ollama chat request: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxOllamaErrorBody))
 		if readErr != nil {
-			return "", fmt.Errorf("Ollama chat returned %s (read error body: %w)", response.Status, readErr)
+			return "", fmt.Errorf("ollama chat returned %s (read error body: %w)", response.Status, readErr)
 		}
-		return "", fmt.Errorf("Ollama chat returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("ollama chat returned %s: %s", response.Status, strings.TrimSpace(string(body)))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxOllamaResponse+1))
