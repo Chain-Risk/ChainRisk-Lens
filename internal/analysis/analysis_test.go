@@ -55,8 +55,12 @@ func TestAnalyze(t *testing.T) {
 			wantRefs:   []string{"target", "A", "B", "C", "D", "E"},
 			wantDepths: []int{0, 1, 1, 2, 2, 3},
 			wantPaths: [][]string{
-				{"target"}, {"target", "A"}, {"target", "B"},
-				{"target", "A", "C"}, {"target", "B", "D"}, {"target", "B", "D", "E"},
+				{"target"},
+				{"target", "A"},
+				{"target", "B"},
+				{"target", "A", "C"},
+				{"target", "B", "D"},
+				{"target", "B", "D", "E"},
 			},
 			wantMax: 3,
 		},
@@ -147,8 +151,11 @@ func TestAnalyze(t *testing.T) {
 func TestAnalyzeDeterministic(t *testing.T) {
 	components := []string{"target", "A", "B", "C", "leaf"}
 	edges := []propagationEdge{
-		{"target", "B"}, {"target", "A"},
-		{"B", "C"}, {"A", "C"}, {"C", "leaf"},
+		{"target", "B"},
+		{"target", "A"},
+		{"B", "C"},
+		{"A", "C"},
+		{"C", "leaf"},
 	}
 
 	firstGraph, err := dependencygraph.New(makeSBOM(components, edges))

@@ -81,7 +81,7 @@ func NewOllamaModel(config OllamaConfig) (*OllamaModel, error) {
 
 	modelName := strings.TrimSpace(config.Model)
 	if modelName == "" {
-		return nil, errors.New("Ollama model name is empty")
+		return nil, errors.New("ollama model name is empty")
 	}
 
 	timeout := config.Timeout
@@ -89,7 +89,7 @@ func NewOllamaModel(config OllamaConfig) (*OllamaModel, error) {
 		timeout = defaultOllamaTimeout
 	}
 	if timeout < 0 {
-		return nil, errors.New("Ollama timeout must be positive")
+		return nil, errors.New("ollama timeout must be positive")
 	}
 
 	return &OllamaModel{
@@ -133,14 +133,14 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("send Ollama chat request: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxOllamaErrorBody))
 		if readErr != nil {
-			return "", fmt.Errorf("Ollama chat returned %s (read error body: %w)", response.Status, readErr)
+			return "", fmt.Errorf("ollama chat returned %s (read error body: %w)", response.Status, readErr)
 		}
-		return "", fmt.Errorf("Ollama chat returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("ollama chat returned %s: %s", response.Status, strings.TrimSpace(string(body)))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxOllamaResponse+1))
@@ -148,7 +148,7 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 		return "", fmt.Errorf("read Ollama chat response: %w", err)
 	}
 	if len(body) > maxOllamaResponse {
-		return "", fmt.Errorf("Ollama chat response exceeds %d bytes", maxOllamaResponse)
+		return "", fmt.Errorf("ollama chat response exceeds %d bytes", maxOllamaResponse)
 	}
 
 	var envelope ollamaChatResponse
@@ -156,7 +156,7 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 		return "", fmt.Errorf("decode Ollama chat response: %w", err)
 	}
 	if envelope.Message == nil || envelope.Message.Content == nil || strings.TrimSpace(*envelope.Message.Content) == "" {
-		return "", errors.New("Ollama chat response is missing message.content")
+		return "", errors.New("ollama chat response is missing message.content")
 	}
 	return *envelope.Message.Content, nil
 }
@@ -167,10 +167,10 @@ func ollamaChatEndpoint(baseURL string) (string, error) {
 		return "", fmt.Errorf("parse Ollama base URL: %w", err)
 	}
 	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Opaque != "" || parsed.Host == "" {
-		return "", errors.New("Ollama base URL must be an absolute http or https URL")
+		return "", errors.New("ollama base URL must be an absolute http or https URL")
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return "", errors.New("Ollama base URL must not contain credentials, a path, query, or fragment")
+		return "", errors.New("ollama base URL must not contain credentials, a path, query, or fragment")
 	}
 
 	return strings.TrimRight(parsed.String(), "/") + "/api/chat", nil
