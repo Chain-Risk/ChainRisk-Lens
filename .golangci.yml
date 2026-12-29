@@ -18,7 +18,6 @@ linters:
           allow:
             - $gostd
             - github.com/Chain-Risk/chainrisk-lens
-          desc: "chainrisk-lens enforces zero external Go runtime dependencies"
     errcheck:
       check-type-assertions: true
       check-blank: false
