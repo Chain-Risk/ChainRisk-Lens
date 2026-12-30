@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Chain-Risk/chainrisk-lens/internal/agent"
+	"github.com/Chain-Risk/chainrisk-lens/internal/auth"
 	"github.com/Chain-Risk/chainrisk-lens/internal/sanitize"
 )
 
@@ -220,6 +221,8 @@ type providerSetupStatus struct {
 	remote       bool
 	apiKeyEnv    string
 	apiKeyStatus string
+	storedStatus string
+	loginURL     string
 	requiresKey  bool
 }
 
@@ -246,6 +249,7 @@ func detectProviderSetupStatus(cfg agent.ProviderConfig, probes setupProbes) pro
 		model:       resolved.Model,
 		remote:      spec.CloudByDefault || agent.IsRemoteEndpoint(resolved.BaseURL),
 		apiKeyEnv:   resolved.APIKeyEnv,
+		loginURL:    spec.LoginURL,
 		requiresKey: spec.RequiresKey,
 	}
 	if probes.goos == "linux" {
@@ -260,6 +264,14 @@ func detectProviderSetupStatus(cfg agent.ProviderConfig, probes setupProbes) pro
 		status.apiKeyStatus = "set"
 	} else {
 		status.apiKeyStatus = "missing"
+	}
+	status.storedStatus = "missing"
+	if store, err := auth.DefaultStore(); err == nil {
+		if _, getErr := store.Get(resolved.Provider); getErr == nil {
+			status.storedStatus = "present (0600)"
+		} else if !errors.Is(getErr, auth.ErrNotFound) {
+			status.storedStatus = "error (" + getErr.Error() + ")"
+		}
 	}
 	return status
 }
@@ -291,6 +303,13 @@ func formatProviderSetupStatus(status providerSetupStatus) string {
 		fmt.Fprintf(&report, "API key env (%s): %s\n", sanitize.Terminal(status.apiKeyEnv), status.apiKeyStatus)
 	} else if !status.requiresKey {
 		fmt.Fprintln(&report, "API key: optional")
+	}
+	fmt.Fprintf(&report, "Stored credential: %s\n", sanitize.Terminal(status.storedStatus))
+	if status.requiresKey && status.apiKeyStatus != "set" && status.storedStatus != "present (0600)" {
+		fmt.Fprintf(&report, "To authenticate, run: chainrisk-lens auth login --provider %s\n", sanitize.Terminal(status.provider))
+		if status.loginURL != "" {
+			fmt.Fprintf(&report, "Account portal: %s\n", sanitize.Terminal(status.loginURL))
+		}
 	}
 	fmt.Fprintln(&report, "Remote probe: skipped (read-only setup does not call paid APIs)")
 	return report.String()

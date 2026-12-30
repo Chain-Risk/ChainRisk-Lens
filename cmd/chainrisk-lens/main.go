@@ -185,6 +185,8 @@ func runWithProviderIO(ctx context.Context, args []string, stdin io.Reader, outp
 				return usageErrorf("%s", err.Error())
 			}
 			return nil
+		case "auth":
+			return runAuth(args[1:], stdin, output, errorOutput, defaultAuthDeps())
 		case "investigate":
 			return runInvestigateWithIO(ctx, args[1:], stdin, output, factory)
 		}
@@ -346,7 +348,8 @@ func defaultInvestigatorFactory(config agent.OllamaConfig) (investigation.Invest
 }
 
 func defaultProviderInvestigatorFactory(primary agent.ProviderConfig, fallback *agent.ProviderConfig) (investigation.Investigator, error) {
-	primaryModel, err := agent.NewModel(primary, os.Getenv)
+	deps := defaultAuthDeps()
+	primaryModel, err := resolveProviderModel(primary, deps)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +360,7 @@ func defaultProviderInvestigatorFactory(primary agent.ProviderConfig, fallback *
 	if fallback == nil {
 		return primaryInv, nil
 	}
-	fallbackModel, err := agent.NewModel(*fallback, os.Getenv)
+	fallbackModel, err := resolveProviderModel(*fallback, deps)
 	if err != nil {
 		return nil, fmt.Errorf("fallback provider: %w", err)
 	}
@@ -1030,6 +1033,7 @@ func writeHelp(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage:
   chainrisk-lens analyze <sbom-file|-> --target <BOM-REF> [options]
   chainrisk-lens investigate <sbom-file|-> --target <BOM-REF> --question <question> [options]
+  chainrisk-lens auth <login|status|logout> [options]
   chainrisk-lens setup [--provider <name>] [--model <tag>] [--api-url <url>] [--api-key-env <VAR>]
   chainrisk-lens version
 

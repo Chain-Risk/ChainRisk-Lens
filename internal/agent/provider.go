@@ -44,6 +44,7 @@ type ProviderSpec struct {
 	DefaultBaseURL string
 	DefaultModel   string
 	DefaultKeyEnv  string
+	LoginURL       string
 	RequiresKey    bool
 	CloudByDefault bool
 }
@@ -100,6 +101,7 @@ func LookupProviderSpec(name string) (ProviderSpec, error) {
 			DefaultBaseURL: DefaultOpenAIBaseURL,
 			DefaultModel:   DefaultOpenAIModel,
 			DefaultKeyEnv:  DefaultOpenAIKeyEnv,
+			LoginURL:       "https://platform.openai.com/api-keys",
 			RequiresKey:    true,
 			CloudByDefault: true,
 		}, nil
@@ -109,6 +111,7 @@ func LookupProviderSpec(name string) (ProviderSpec, error) {
 			DefaultBaseURL: DefaultGrokBaseURL,
 			DefaultModel:   DefaultGrokModel,
 			DefaultKeyEnv:  DefaultGrokKeyEnv,
+			LoginURL:       "https://console.x.ai/",
 			RequiresKey:    true,
 			CloudByDefault: true,
 		}, nil
@@ -118,6 +121,7 @@ func LookupProviderSpec(name string) (ProviderSpec, error) {
 			DefaultBaseURL: DefaultClaudeBaseURL,
 			DefaultModel:   DefaultClaudeModel,
 			DefaultKeyEnv:  DefaultClaudeKeyEnv,
+			LoginURL:       "https://console.anthropic.com/settings/keys",
 			RequiresKey:    true,
 			CloudByDefault: true,
 		}, nil
@@ -127,6 +131,7 @@ func LookupProviderSpec(name string) (ProviderSpec, error) {
 			DefaultBaseURL: DefaultGeminiBaseURL,
 			DefaultModel:   DefaultGeminiModel,
 			DefaultKeyEnv:  DefaultGeminiKeyEnv,
+			LoginURL:       "https://aistudio.google.com/apikey",
 			RequiresKey:    true,
 			CloudByDefault: true,
 		}, nil
@@ -198,7 +203,7 @@ func NewModel(cfg ProviderConfig, getenv func(string) string) (Model, error) {
 		apiKey = getenv(resolved.APIKeyEnv)
 	}
 	if spec.RequiresKey && strings.TrimSpace(apiKey) == "" {
-		return nil, fmt.Errorf("provider %q requires API key in environment variable %s", resolved.Provider, resolved.APIKeyEnv)
+		return nil, fmt.Errorf("provider %q requires authentication: run 'chainrisk-lens auth login --provider %s' or set %s", resolved.Provider, resolved.Provider, resolved.APIKeyEnv)
 	}
 
 	switch resolved.Provider {

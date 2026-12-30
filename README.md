@@ -119,12 +119,17 @@ chainrisk-lens investigate testdata/minimal-cyclonedx.json \
   --model chainrisk-lens-ft:v1 \
   --question "What could be affected if this component is compromised?"
 
-# Optional cloud providers (explicit --allow-remote required; keys read from env only)
-ANTHROPIC_API_KEY=... chainrisk-lens investigate testdata/minimal-cyclonedx.json \
+# Optional cloud providers (explicit --allow-remote required)
+# Local 'ollama' / loopback fine-tuned models need no login.
+# For Claude, GPT, Grok, Gemini, or remote endpoints, sign in securely once (saved at mode 0600)
+# or pass credentials via environment variables (raw --api-key flags are rejected):
+chainrisk-lens auth login --provider claude
+chainrisk-lens auth status
+chainrisk-lens investigate testdata/minimal-cyclonedx.json \
   --target library@2.3.4 --provider claude --allow-remote --question "What is affected?"
 
 # Hybrid: local fine-tuned specialist first, escalate to cloud only on failure or validation error
-ANTHROPIC_API_KEY=... chainrisk-lens investigate testdata/minimal-cyclonedx.json \
+chainrisk-lens investigate testdata/minimal-cyclonedx.json \
   --target library@2.3.4 --provider ollama --model chainrisk-lens-ft:v1 \
   --fallback-provider claude --allow-remote --question "What is affected?"
 ```
@@ -139,6 +144,7 @@ ANTHROPIC_API_KEY=... chainrisk-lens investigate testdata/minimal-cyclonedx.json
 | :--- | :--- | :--- |
 | `analyze` | `chainrisk-lens analyze <sbom-file\|-> --target <BOM-REF> [options]` | Deterministic offline downstream impact analysis (`human` or `json`). |
 | `investigate` | `chainrisk-lens investigate <sbom-file\|-> --target <BOM-REF> --question <text> [options]` | Request and validate a structured explanation from a local or cloud AI provider. |
+| `auth` | `chainrisk-lens auth <login\|status\|logout> [--provider <name>] [--from-stdin] [--all]` | Manage BYOC provider credentials securely (`0700` dir, `0600` symlink-refusing atomic store, hidden TTY prompt). Not required for local `ollama` / loopback models. |
 | `setup` | `chainrisk-lens setup [--provider <name>] [--model <tag>] [--api-url <url>] [--api-key-env <VAR>]` | Read-only environment and AI provider readiness check (never prints secret values or calls paid APIs). |
 | `version` | `chainrisk-lens version` | Print `chainrisk-lens <Version> (commit: <Commit>, date: <Date>)`. |
 
