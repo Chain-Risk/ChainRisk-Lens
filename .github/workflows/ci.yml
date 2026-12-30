@@ -23,12 +23,12 @@ jobs:
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4 # pin via pinact
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5 # pin via pinact
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -52,6 +52,12 @@ jobs:
       - name: Run tests with race detector and coverage
         run: go test -race -cover ./...
 
+      - name: Fuzz smoke test
+        run: |
+          go test -run=^$ -fuzz=FuzzParse -fuzztime=3s ./internal/sbom
+          go test -run=^$ -fuzz=FuzzTerminal -fuzztime=3s ./internal/sanitize
+          go test -run=^$ -fuzz=FuzzBuildGraph -fuzztime=3s ./internal/graph
+
       - name: Build static binary
         env:
           CGO_ENABLED: "0"
@@ -69,19 +75,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4 # pin via pinact
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5 # pin via pinact
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.mod
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v7 # pin via pinact
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
         with:
           version: v2.16.0
 
@@ -90,12 +96,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4 # pin via pinact
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5 # pin via pinact
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
