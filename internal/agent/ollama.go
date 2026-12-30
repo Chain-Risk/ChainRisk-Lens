@@ -1,14 +1,11 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -16,55 +13,23 @@ import (
 const (
 	defaultOllamaBaseURL = "http://127.0.0.1:11434"
 	defaultOllamaTimeout = 5 * time.Minute
-	maxOllamaResponse    = 4 << 20
-	maxOllamaErrorBody   = 4 << 10
 )
-
-const ollamaInvestigationSchema = `{
-  "type": "object",
-  "properties": {
-    "summary": {"type": "string"},
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "statement": {"type": "string"},
-          "evidence": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "bomRefs": {"type": "array", "items": {"type": "string"}}
-              },
-              "required": ["bomRefs"],
-              "additionalProperties": false
-            }
-          }
-        },
-        "required": ["statement", "evidence"],
-        "additionalProperties": false
-      }
-    },
-    "uncertainty": {"type": "array", "items": {"type": "string"}},
-    "nextSteps": {"type": "array", "items": {"type": "string"}}
-  },
-  "required": ["summary", "findings", "uncertainty", "nextSteps"],
-  "additionalProperties": false
-}`
 
 // OllamaConfig configures the local Ollama chat endpoint and request timeout.
 type OllamaConfig struct {
-	BaseURL string
-	Model   string
-	Timeout time.Duration
+	BaseURL   string
+	Model     string
+	Timeout   time.Duration
+	MaxTokens int
 }
 
-// OllamaModel implements Model using Ollama's local, non-streaming chat API.
+// OllamaModel implements Model and StructuredModel using Ollama's local,
+// non-streaming chat API.
 type OllamaModel struct {
-	endpoint string
-	model    string
-	client   *http.Client
+	endpoint  string
+	model     string
+	maxTokens int
+	client    *http.Client
 }
 
 // NewOllamaModel creates an Ollama-backed model. Model installation and
@@ -84,71 +49,56 @@ func NewOllamaModel(config OllamaConfig) (*OllamaModel, error) {
 		return nil, errors.New("ollama model name is empty")
 	}
 
-	timeout := config.Timeout
-	if timeout == 0 {
-		timeout = defaultOllamaTimeout
-	}
-	if timeout < 0 {
+	timeout, err := resolveTimeout(config.Timeout, defaultOllamaTimeout)
+	if err != nil {
 		return nil, errors.New("ollama timeout must be positive")
 	}
 
 	return &OllamaModel{
-		endpoint: endpoint,
-		model:    modelName,
-		client: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				Proxy: nil,
-			},
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		endpoint:  endpoint,
+		model:     modelName,
+		maxTokens: config.MaxTokens,
+		client:    newHardenedHTTPClient(timeout, true),
 	}, nil
 }
 
 // Generate sends prompt unchanged as a user message and returns only the
 // assistant message content for Investigator's structured-result validation.
 func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, error) {
-	requestBody, err := json.Marshal(ollamaChatRequest{
-		Model: model.model,
-		Messages: []ollamaMessage{{
-			Role:    "user",
-			Content: prompt,
-		}},
-		Stream: false,
-		Format: json.RawMessage(ollamaInvestigationSchema),
-	})
-	if err != nil {
-		return "", fmt.Errorf("marshal Ollama chat request: %w", err)
+	return model.GenerateStructured(ctx, promptPartsFromLegacy(prompt))
+}
+
+// GenerateStructured sends separated system/user messages, JSON schema format,
+// and deterministic decoding options to Ollama's /api/chat endpoint.
+func (model *OllamaModel) GenerateStructured(ctx context.Context, req PromptRequest) (string, error) {
+	messages := make([]ollamaMessage, 0, 2)
+	if req.System != "" {
+		messages = append(messages, ollamaMessage{Role: "system", Content: req.System})
+	}
+	messages = append(messages, ollamaMessage{Role: "user", Content: req.User})
+
+	schema := req.Schema
+	if len(schema) == 0 {
+		schema = json.RawMessage(investigationSchemaJSON)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, model.endpoint, bytes.NewReader(requestBody))
-	if err != nil {
-		return "", fmt.Errorf("construct Ollama chat request: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-
-	response, err := model.client.Do(request)
-	if err != nil {
-		return "", fmt.Errorf("send Ollama chat request: %w", err)
-	}
-	defer func() { _ = response.Body.Close() }()
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxOllamaErrorBody))
-		if readErr != nil {
-			return "", fmt.Errorf("ollama chat returned %s (read error body: %w)", response.Status, readErr)
-		}
-		return "", fmt.Errorf("ollama chat returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	temp := req.Temperature
+	options := &ollamaOptions{Temperature: &temp}
+	if req.MaxTokens > 0 {
+		options.NumPredict = req.MaxTokens
+	} else if model.maxTokens > 0 {
+		options.NumPredict = model.maxTokens
 	}
 
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxOllamaResponse+1))
+	body, err := postJSON(ctx, model.client, model.endpoint, nil, ollamaChatRequest{
+		Model:    model.model,
+		Messages: messages,
+		Stream:   false,
+		Format:   schema,
+		Options:  options,
+	}, "ollama chat")
 	if err != nil {
-		return "", fmt.Errorf("read Ollama chat response: %w", err)
-	}
-	if len(body) > maxOllamaResponse {
-		return "", fmt.Errorf("ollama chat response exceeds %d bytes", maxOllamaResponse)
+		return "", err
 	}
 
 	var envelope ollamaChatResponse
@@ -162,17 +112,10 @@ func (model *OllamaModel) Generate(ctx context.Context, prompt string) (string, 
 }
 
 func ollamaChatEndpoint(baseURL string) (string, error) {
-	parsed, err := url.Parse(baseURL)
+	parsed, err := validateEndpointURL(baseURL, false, true, "ollama")
 	if err != nil {
-		return "", fmt.Errorf("parse Ollama base URL: %w", err)
+		return "", err
 	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Opaque != "" || parsed.Host == "" {
-		return "", errors.New("ollama base URL must be an absolute http or https URL")
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return "", errors.New("ollama base URL must not contain credentials, a path, query, or fragment")
-	}
-
 	return strings.TrimRight(parsed.String(), "/") + "/api/chat", nil
 }
 
@@ -181,6 +124,12 @@ type ollamaChatRequest struct {
 	Messages []ollamaMessage `json:"messages"`
 	Stream   bool            `json:"stream"`
 	Format   json.RawMessage `json:"format"`
+	Options  *ollamaOptions  `json:"options,omitempty"`
+}
+
+type ollamaOptions struct {
+	Temperature *float64 `json:"temperature,omitempty"`
+	NumPredict  int      `json:"num_predict,omitempty"`
 }
 
 type ollamaMessage struct {
