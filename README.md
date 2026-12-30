@@ -14,8 +14,6 @@
 
 ---
 
-> **Upcoming merge note:** This README reflects the full capability set including open Draft PR [#3](https://github.com/Chain-Risk/ChainRisk-Lens/pull/3) (`feat/align-with-chainrisk-cli`), which aligns ChainRisk Lens with [`Chain-Risk/chainrisk`](https://github.com/Chain-Risk/chainrisk) CLI hardening (safe I/O, stdin `-`, exit codes `0–4`, `--output`, `--fail-on-impact`, `version`, terminal sanitization, `schemaVersion: "v1"` JSON, and CI/linter hardening).
-
 ## Overview
 
 **ChainRisk Lens** separates **deterministic supply-chain evidence** from **optional AI-assisted explanation**:
@@ -114,12 +112,26 @@ chainrisk-lens analyze testdata/minimal-cyclonedx.json \
   --format json \
   --output impact.json
 
-# Optional AI-assisted explanation via local Ollama
+# Optional AI-assisted explanation via local Ollama (or your fine-tuned model)
 chainrisk-lens investigate testdata/minimal-cyclonedx.json \
   --target library@2.3.4 \
-  --model qwen2.5:3b \
-  --ollama-url http://localhost:11434 \
+  --provider ollama \
+  --model chainrisk-lens-ft:v1 \
   --question "What could be affected if this component is compromised?"
+
+# Optional cloud providers (explicit --allow-remote required)
+# Local 'ollama' / loopback fine-tuned models need no login.
+# For Claude, GPT, Grok, Gemini, or remote endpoints, sign in securely once (saved at mode 0600)
+# or pass credentials via environment variables (raw --api-key flags are rejected):
+chainrisk-lens auth login --provider claude
+chainrisk-lens auth status
+chainrisk-lens investigate testdata/minimal-cyclonedx.json \
+  --target library@2.3.4 --provider claude --allow-remote --question "What is affected?"
+
+# Hybrid: local fine-tuned specialist first, escalate to cloud only on failure or validation error
+chainrisk-lens investigate testdata/minimal-cyclonedx.json \
+  --target library@2.3.4 --provider ollama --model chainrisk-lens-ft:v1 \
+  --fallback-provider claude --allow-remote --question "What is affected?"
 ```
 
 ---
@@ -131,8 +143,9 @@ chainrisk-lens investigate testdata/minimal-cyclonedx.json \
 | Command | Usage | Purpose |
 | :--- | :--- | :--- |
 | `analyze` | `chainrisk-lens analyze <sbom-file\|-> --target <BOM-REF> [options]` | Deterministic offline downstream impact analysis (`human` or `json`). |
-| `investigate` | `chainrisk-lens investigate <sbom-file\|-> --target <BOM-REF> --question <text> [options]` | Request and validate a structured explanation from an Ollama-compatible endpoint. |
-| `setup` | `chainrisk-lens setup` | Read-only OS, WSL, Ollama binary, API, and default model diagnostics (`http://localhost:11434`, `gemma4:e2b`). |
+| `investigate` | `chainrisk-lens investigate <sbom-file\|-> --target <BOM-REF> --question <text> [options]` | Request and validate a structured explanation from a local or cloud AI provider. |
+| `auth` | `chainrisk-lens auth <login\|status\|logout> [--provider <name>] [--from-stdin] [--all]` | Manage BYOC provider credentials securely (`0700` dir, `0600` symlink-refusing atomic store, hidden TTY prompt). Not required for local `ollama` / loopback models. |
+| `setup` | `chainrisk-lens setup [--provider <name>] [--model <tag>] [--api-url <url>] [--api-key-env <VAR>]` | Read-only environment and AI provider readiness check (never prints secret values or calls paid APIs). |
 | `version` | `chainrisk-lens version` | Print `chainrisk-lens <Version> (commit: <Commit>, date: <Date>)`. |
 
 ### Flags (`analyze` / `investigate`)
@@ -148,8 +161,17 @@ chainrisk-lens investigate testdata/minimal-cyclonedx.json \
 | `--max-file-size <bytes>` | `67108864` (64 MiB) | Maximum input byte size (`0` uses default). |
 | `--no-color` | `false` | Disable colored output (also respects non-empty `NO_COLOR`). |
 | `--question <text>` | *(required once)* | `investigate`: question to answer from validated evidence. |
-| `--model <tag>` | `gemma4:e2b` | `investigate`: Ollama model tag. |
-| `--ollama-url <url>` | `http://localhost:11434` | `investigate`: Ollama base URL (absolute `http`/`https`, no credentials/path/query/fragment). |
+| `--provider <name>` | `ollama` | `investigate`: `ollama`\|`local`, `openai`\|`gpt`, `grok`, `claude`, `gemini`, or `openai-compat` (`vllm`/`llamacpp`). |
+| `--model <tag>` | provider default | `investigate`: model identifier for the selected provider (`gemma4:e2b` for Ollama). |
+| `--api-url <url>` | provider default | `investigate`: base URL override (required for `openai-compat`; `https://` required for non-loopback). |
+| `--ollama-url <url>` | `http://localhost:11434` | `investigate`: alias for `--api-url` when using `--provider ollama`. |
+| `--api-key-env <VAR>` | provider default | `investigate`: env var holding the API key (`OPENAI_API_KEY`, `XAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`). Raw `--api-key` flags are rejected. |
+| `--allow-remote` | `false` | `investigate`: explicitly permit sending SBOM evidence to cloud or non-loopback `openai-compat` endpoints. |
+| `--max-tokens <N>` | `1024` | `investigate`: maximum output tokens requested from the model. |
+| `--fallback-provider <name>` | *(unset)* | `investigate`: optional escalation provider used only if primary fails or fails validation. |
+| `--fallback-model <tag>` | provider default | `investigate`: model override for fallback provider. |
+| `--fallback-api-url <url>` | provider default | `investigate`: base URL override for fallback provider. |
+| `--fallback-api-key-env <VAR>` | provider default | `investigate`: API key env var override for fallback provider. |
 | `-h`, `--help` | — | Print help to `stderr` and exit `0`. |
 
 Use `--` before filenames that begin with `-` (single `-` reads CycloneDX JSON from stdin).

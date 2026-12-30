@@ -58,7 +58,7 @@ func usageErrorf(format string, args ...any) error {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	err := executeWithInput(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultInvestigatorFactory)
+	err := executeWithProviderInput(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, defaultProviderInvestigatorFactory)
 	stop()
 	if err != nil {
 		os.Exit(exitCodeForError(err))
@@ -96,14 +96,35 @@ func defaultOllamaConfig() agent.OllamaConfig {
 	return agent.OllamaConfig{BaseURL: defaultOllamaBaseURL, Model: defaultOllamaModel}
 }
 
-type investigatorFactory func(agent.OllamaConfig) (investigation.Investigator, error)
+type (
+	investigatorFactory         func(agent.OllamaConfig) (investigation.Investigator, error)
+	providerInvestigatorFactory func(primary agent.ProviderConfig, fallback *agent.ProviderConfig) (investigation.Investigator, error)
+)
+
+func adaptLegacyFactory(factory investigatorFactory) providerInvestigatorFactory {
+	if factory == nil {
+		return nil
+	}
+	return func(primary agent.ProviderConfig, _ *agent.ProviderConfig) (investigation.Investigator, error) {
+		return factory(agent.OllamaConfig{
+			BaseURL:   primary.BaseURL,
+			Model:     primary.Model,
+			Timeout:   primary.Timeout,
+			MaxTokens: primary.MaxTokens,
+		})
+	}
+}
 
 func execute(ctx context.Context, args []string, output, errorOutput io.Writer, factory investigatorFactory) error {
 	return executeWithInput(ctx, args, os.Stdin, output, errorOutput, factory)
 }
 
 func executeWithInput(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory investigatorFactory) error {
-	err := runWithIO(ctx, args, stdin, output, errorOutput, factory, defaultOllamaConfig(), defaultSetupProbes())
+	return executeWithProviderInput(ctx, args, stdin, output, errorOutput, adaptLegacyFactory(factory))
+}
+
+func executeWithProviderInput(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory providerInvestigatorFactory) error {
+	err := runWithProviderIO(ctx, args, stdin, output, errorOutput, factory, defaultOllamaConfig(), defaultSetupProbes())
 	if err != nil {
 		if errors.Is(err, errShowHelp) {
 			writeHelp(errorOutput)
@@ -118,11 +139,19 @@ func runWithInvestigatorFactory(ctx context.Context, args []string, output io.Wr
 	return runWithSetupDependencies(ctx, args, output, factory, defaultOllamaConfig(), defaultSetupProbes())
 }
 
+func runWithProviderFactory(ctx context.Context, args []string, output io.Writer, factory providerInvestigatorFactory) error {
+	return runWithProviderIO(ctx, args, strings.NewReader(""), output, io.Discard, factory, defaultOllamaConfig(), defaultSetupProbes())
+}
+
 func runWithSetupDependencies(ctx context.Context, args []string, output io.Writer, factory investigatorFactory, config agent.OllamaConfig, probes setupProbes) error {
 	return runWithIO(ctx, args, strings.NewReader(""), output, io.Discard, factory, config, probes)
 }
 
 func runWithIO(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory investigatorFactory, config agent.OllamaConfig, probes setupProbes) error {
+	return runWithProviderIO(ctx, args, stdin, output, errorOutput, adaptLegacyFactory(factory), config, probes)
+}
+
+func runWithProviderIO(ctx context.Context, args []string, stdin io.Reader, output, errorOutput io.Writer, factory providerInvestigatorFactory, config agent.OllamaConfig, probes setupProbes) error {
 	_ = errorOutput
 	if len(args) > 0 {
 		switch args[0] {
@@ -150,9 +179,14 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, output, erro
 				return errShowHelp
 			}
 			if err := runSetup(args[1:], output, config, probes); err != nil {
+				if errors.Is(err, errShowHelp) {
+					return err
+				}
 				return usageErrorf("%s", err.Error())
 			}
 			return nil
+		case "auth":
+			return runAuth(args[1:], stdin, output, errorOutput, defaultAuthDeps())
 		case "investigate":
 			return runInvestigateWithIO(ctx, args[1:], stdin, output, factory)
 		}
@@ -254,7 +288,7 @@ func runAnalyzeWithIO(args []string, stdin io.Reader, output io.Writer) error {
 	return nil
 }
 
-func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, output io.Writer, factory investigatorFactory) error {
+func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, output io.Writer, factory providerInvestigatorFactory) error {
 	options, err := parseInvestigateArgs(args)
 	if err != nil {
 		return err
@@ -281,7 +315,7 @@ func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, o
 	if factory == nil {
 		return errors.New("investigator factory is nil")
 	}
-	investigator, err := factory(options.ollama)
+	investigator, err := factory(options.primary, options.fallback)
 	if err != nil {
 		return fmt.Errorf("create investigator: %w", err)
 	}
@@ -310,7 +344,31 @@ func defaultInvestigatorFactory(config agent.OllamaConfig) (investigation.Invest
 	if err != nil {
 		return nil, err
 	}
-	return agent.New(model)
+	return agent.NewWithOptions(model, config.MaxTokens)
+}
+
+func defaultProviderInvestigatorFactory(primary agent.ProviderConfig, fallback *agent.ProviderConfig) (investigation.Investigator, error) {
+	deps := defaultAuthDeps()
+	primaryModel, err := resolveProviderModel(primary, deps)
+	if err != nil {
+		return nil, err
+	}
+	primaryInv, err := agent.NewWithOptions(primaryModel, primary.MaxTokens)
+	if err != nil {
+		return nil, err
+	}
+	if fallback == nil {
+		return primaryInv, nil
+	}
+	fallbackModel, err := resolveProviderModel(*fallback, deps)
+	if err != nil {
+		return nil, fmt.Errorf("fallback provider: %w", err)
+	}
+	fallbackInv, err := agent.NewWithOptions(fallbackModel, fallback.MaxTokens)
+	if err != nil {
+		return nil, fmt.Errorf("fallback provider: %w", err)
+	}
+	return agent.NewFallback(primaryInv, fallbackInv)
 }
 
 type analyzeOptions struct {
@@ -326,7 +384,8 @@ type investigateOptions struct {
 	sbomPath     string
 	targetBOMRef string
 	question     string
-	ollama       agent.OllamaConfig
+	primary      agent.ProviderConfig
+	fallback     *agent.ProviderConfig
 	io           commonIOOptions
 }
 
@@ -402,7 +461,19 @@ func parseCommonIOFlag(args []string, i int, opts *commonIOOptions, seen map[str
 }
 
 func parseInvestigateArgs(args []string) (investigateOptions, error) {
-	options := investigateOptions{ollama: defaultOllamaConfig()}
+	options := investigateOptions{
+		primary: agent.ProviderConfig{
+			Provider: agent.ProviderOllama,
+		},
+	}
+	var (
+		hasFallback       bool
+		fallbackCfg       agent.ProviderConfig
+		hasFallbackSubOpt bool
+		ollamaURLSet      bool
+		apiURLSet         bool
+		allowRemote       bool
+	)
 	seen := make(map[string]bool)
 	afterDash := false
 
@@ -424,6 +495,13 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 				continue
 			}
 			switch {
+			case arg == "--api-key" || strings.HasPrefix(arg, "--api-key="):
+				return investigateOptions{}, usageErrorf("--api-key is not supported; pass credentials via environment variables and --api-key-env")
+			case arg == "--fallback-api-key" || strings.HasPrefix(arg, "--fallback-api-key="):
+				return investigateOptions{}, usageErrorf("--fallback-api-key is not supported; pass credentials via environment variables and --fallback-api-key-env")
+			case arg == "--allow-remote":
+				allowRemote = true
+				continue
 			case arg == "--target" || strings.HasPrefix(arg, "--target="):
 				p := seen["target"]
 				val, ni, err := parseFlagValue(args, i, "--target", &p, "--target requires a BOM-REF")
@@ -450,6 +528,20 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 				options.question = val
 				i = ni
 				continue
+			case arg == "--provider" || strings.HasPrefix(arg, "--provider="):
+				p := seen["provider"]
+				val, ni, err := parseFlagValue(args, i, "--provider", &p, "--provider requires a provider name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["provider"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--provider requires a non-empty provider name")
+				}
+				options.primary.Provider = val
+				i = ni
+				continue
 			case arg == "--model" || strings.HasPrefix(arg, "--model="):
 				p := seen["model"]
 				val, ni, err := parseFlagValue(args, i, "--model", &p, "--model requires a non-empty model name")
@@ -461,7 +553,22 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 				if val == "" {
 					return investigateOptions{}, usageErrorf("--model requires a non-empty model name")
 				}
-				options.ollama.Model = val
+				options.primary.Model = val
+				i = ni
+				continue
+			case arg == "--api-url" || strings.HasPrefix(arg, "--api-url="):
+				p := seen["api-url"]
+				val, ni, err := parseFlagValue(args, i, "--api-url", &p, "--api-url requires a non-empty URL")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["api-url"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--api-url requires a non-empty URL")
+				}
+				apiURLSet = true
+				options.primary.BaseURL = val
 				i = ni
 				continue
 			case arg == "--ollama-url" || strings.HasPrefix(arg, "--ollama-url="):
@@ -475,7 +582,96 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 				if val == "" {
 					return investigateOptions{}, usageErrorf("--ollama-url requires a non-empty URL")
 				}
-				options.ollama.BaseURL = val
+				ollamaURLSet = true
+				options.primary.BaseURL = val
+				i = ni
+				continue
+			case arg == "--api-key-env" || strings.HasPrefix(arg, "--api-key-env="):
+				p := seen["api-key-env"]
+				val, ni, err := parseFlagValue(args, i, "--api-key-env", &p, "--api-key-env requires an environment variable name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["api-key-env"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--api-key-env requires a non-empty environment variable name")
+				}
+				options.primary.APIKeyEnv = val
+				i = ni
+				continue
+			case arg == "--max-tokens" || strings.HasPrefix(arg, "--max-tokens="):
+				p := seen["max-tokens"]
+				val, ni, err := parseFlagValue(args, i, "--max-tokens", &p, "--max-tokens requires a positive integer")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["max-tokens"] = true
+				n, err := strconv.Atoi(val)
+				if err != nil || n <= 0 {
+					return investigateOptions{}, usageErrorf("--max-tokens must be a positive integer")
+				}
+				options.primary.MaxTokens = n
+				i = ni
+				continue
+			case arg == "--fallback-provider" || strings.HasPrefix(arg, "--fallback-provider="):
+				p := seen["fallback-provider"]
+				val, ni, err := parseFlagValue(args, i, "--fallback-provider", &p, "--fallback-provider requires a provider name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["fallback-provider"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--fallback-provider requires a non-empty provider name")
+				}
+				hasFallback = true
+				fallbackCfg.Provider = val
+				i = ni
+				continue
+			case arg == "--fallback-model" || strings.HasPrefix(arg, "--fallback-model="):
+				p := seen["fallback-model"]
+				val, ni, err := parseFlagValue(args, i, "--fallback-model", &p, "--fallback-model requires a model name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["fallback-model"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--fallback-model requires a non-empty model name")
+				}
+				hasFallbackSubOpt = true
+				fallbackCfg.Model = val
+				i = ni
+				continue
+			case arg == "--fallback-api-url" || strings.HasPrefix(arg, "--fallback-api-url="):
+				p := seen["fallback-api-url"]
+				val, ni, err := parseFlagValue(args, i, "--fallback-api-url", &p, "--fallback-api-url requires a URL")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["fallback-api-url"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--fallback-api-url requires a non-empty URL")
+				}
+				hasFallbackSubOpt = true
+				fallbackCfg.BaseURL = val
+				i = ni
+				continue
+			case arg == "--fallback-api-key-env" || strings.HasPrefix(arg, "--fallback-api-key-env="):
+				p := seen["fallback-api-key-env"]
+				val, ni, err := parseFlagValue(args, i, "--fallback-api-key-env", &p, "--fallback-api-key-env requires an environment variable name")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["fallback-api-key-env"] = true
+				val = strings.TrimSpace(val)
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--fallback-api-key-env requires a non-empty environment variable name")
+				}
+				hasFallbackSubOpt = true
+				fallbackCfg.APIKeyEnv = val
 				i = ni
 				continue
 			case arg != "-" && strings.HasPrefix(arg, "-"):
@@ -497,6 +693,46 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 	}
 	if !seen["question"] {
 		return investigateOptions{}, usageErrorf("missing required --question <question>")
+	}
+	if apiURLSet && ollamaURLSet {
+		return investigateOptions{}, usageErrorf("specify only one of --api-url or --ollama-url")
+	}
+	if hasFallbackSubOpt && !hasFallback {
+		return investigateOptions{}, usageErrorf("--fallback-model, --fallback-api-url, and --fallback-api-key-env require --fallback-provider")
+	}
+
+	options.primary.AllowRemote = allowRemote
+	canonicalPrimary, _, err := agent.ResolveProviderConfig(options.primary)
+	if err != nil {
+		return investigateOptions{}, usageErrorf("%s", err.Error())
+	}
+	if ollamaURLSet && canonicalPrimary.Provider != agent.ProviderOllama {
+		return investigateOptions{}, usageErrorf("--ollama-url is only valid with --provider ollama; use --api-url for %s", canonicalPrimary.Provider)
+	}
+	if canonicalPrimary.Provider == agent.ProviderOllama && !apiURLSet && !ollamaURLSet {
+		canonicalPrimary.BaseURL = defaultOllamaBaseURL
+	}
+	if canonicalPrimary.Provider == agent.ProviderOllama && !seen["model"] {
+		canonicalPrimary.Model = defaultOllamaModel
+	}
+	options.primary = canonicalPrimary
+
+	if hasFallback {
+		fallbackCfg.AllowRemote = allowRemote
+		if fallbackCfg.MaxTokens == 0 {
+			fallbackCfg.MaxTokens = canonicalPrimary.MaxTokens
+		}
+		canonicalFallback, _, err := agent.ResolveProviderConfig(fallbackCfg)
+		if err != nil {
+			return investigateOptions{}, usageErrorf("fallback %s", err.Error())
+		}
+		if canonicalFallback.Provider == agent.ProviderOllama && !seen["fallback-api-url"] {
+			canonicalFallback.BaseURL = defaultOllamaBaseURL
+		}
+		if canonicalFallback.Provider == agent.ProviderOllama && !seen["fallback-model"] {
+			canonicalFallback.Model = defaultOllamaModel
+		}
+		options.fallback = &canonicalFallback
 	}
 	return options, nil
 }
@@ -797,22 +1033,34 @@ func writeHelp(w io.Writer) {
 	_, _ = fmt.Fprint(w, `Usage:
   chainrisk-lens analyze <sbom-file|-> --target <BOM-REF> [options]
   chainrisk-lens investigate <sbom-file|-> --target <BOM-REF> --question <question> [options]
-  chainrisk-lens setup
+  chainrisk-lens auth <login|status|logout> [options]
+  chainrisk-lens setup [--provider <name>] [--model <tag>] [--api-url <url>] [--api-key-env <VAR>]
   chainrisk-lens version
 
 Options (analyze / investigate):
-  --target=<BOM-REF>       Target component BOM-REF (required once)
-  --format=<human|json>    Output format for analyze (default: human; json uses schemaVersion "v1")
-  --fail-on-impact=<N>     Exit 3 when downstream impact >= N (analyze only)
-  --output=<path>          Write report atomically to <path> (refuses symlinks), or '-' for stdout
-  --root-dir=<dir>         Confine input/output paths to <dir> (relative path required)
-  --no-follow              Refuse to follow symlinks on input files
-  --max-file-size=<bytes>  Maximum input size in bytes (default: 67108864 / 64 MiB)
-  --no-color               Disable colored output (also respects NO_COLOR)
-  --question=<text>        Investigation question (investigate only; required once)
-  --model=<tag>            Ollama model tag (investigate only)
-  --ollama-url=<url>       Ollama base URL (investigate only)
-  -h, --help               Show help
+  --target=<BOM-REF>           Target component BOM-REF (required once)
+  --format=<human|json>        Output format for analyze (default: human; json uses schemaVersion "v1")
+  --fail-on-impact=<N>         Exit 3 when downstream impact >= N (analyze only)
+  --output=<path>              Write report atomically to <path> (refuses symlinks), or '-' for stdout
+  --root-dir=<dir>             Confine input/output paths to <dir> (relative path required)
+  --no-follow                  Refuse to follow symlinks on input files
+  --max-file-size=<bytes>      Maximum input size in bytes (default: 67108864 / 64 MiB)
+  --no-color                   Disable colored output (also respects NO_COLOR)
+
+Options (investigate):
+  --question=<text>            Investigation question (required once)
+  --provider=<name>            AI backend: ollama|local (default), openai|gpt, grok, claude, gemini, openai-compat
+  --model=<tag>                Model identifier for the selected provider
+  --api-url=<url>              Base URL override (required for openai-compat; https required for non-loopback)
+  --ollama-url=<url>           Alias for --api-url when using --provider ollama
+  --api-key-env=<VAR>          Environment variable holding the API key (raw --api-key flags are rejected)
+  --allow-remote               Explicitly allow sending SBOM evidence to cloud or non-loopback endpoints
+  --max-tokens=<N>             Maximum output tokens requested from the model (default: 1024)
+  --fallback-provider=<name>   Optional escalation provider used if primary fails or fails validation
+  --fallback-model=<tag>       Model override for fallback provider
+  --fallback-api-url=<url>     Base URL override for fallback provider
+  --fallback-api-key-env=<VAR> API key env var override for fallback provider
+  -h, --help                   Show help
 
 Input:
   Use '-' to read CycloneDX JSON from stdin. Use '--' before flag-shaped filenames.

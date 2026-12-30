@@ -18,9 +18,26 @@ type Model interface {
 	Generate(ctx context.Context, prompt string) (string, error)
 }
 
+// PromptRequest carries separated system instructions, untrusted user data,
+// a JSON schema contract, and deterministic decoding parameters.
+type PromptRequest struct {
+	System      string
+	User        string
+	Schema      json.RawMessage
+	Temperature float64
+	MaxTokens   int
+}
+
+// StructuredModel is implemented by providers that support separated
+// system/user roles, JSON schema enforcement, and decoding options.
+type StructuredModel interface {
+	GenerateStructured(ctx context.Context, req PromptRequest) (string, error)
+}
+
 // Investigator adapts a model to the investigation contract.
 type Investigator struct {
-	model Model
+	model     Model
+	maxTokens int
 }
 
 // New creates an investigator backed by model.
@@ -29,6 +46,17 @@ func New(model Model) (*Investigator, error) {
 		return nil, errors.New("model is nil")
 	}
 	return &Investigator{model: model}, nil
+}
+
+// NewWithOptions creates an investigator with explicit decoding options.
+func NewWithOptions(model Model, maxTokens int) (*Investigator, error) {
+	if model == nil {
+		return nil, errors.New("model is nil")
+	}
+	if maxTokens < 0 {
+		return nil, errors.New("max tokens must be non-negative")
+	}
+	return &Investigator{model: model, maxTokens: maxTokens}, nil
 }
 
 // Investigate asks the model for a structured explanation and validates its
@@ -50,11 +78,29 @@ func (investigator *Investigator) Investigate(ctx context.Context, request inves
 		return investigation.Result{}, fmt.Errorf("validate investigation evidence: %w", err)
 	}
 
-	prompt, err := buildPrompt(request, evidence)
-	if err != nil {
-		return investigation.Result{}, fmt.Errorf("build investigation prompt: %w", err)
+	var (
+		responseText string
+		err          error
+	)
+	if structured, ok := investigator.model.(StructuredModel); ok {
+		userContent, buildErr := buildEvidenceUserPrompt(request, evidence)
+		if buildErr != nil {
+			return investigation.Result{}, fmt.Errorf("build investigation prompt: %w", buildErr)
+		}
+		responseText, err = structured.GenerateStructured(ctx, PromptRequest{
+			System:      promptInstructions,
+			User:        userContent,
+			Schema:      json.RawMessage(investigationSchemaJSON),
+			Temperature: 0,
+			MaxTokens:   investigator.maxTokens,
+		})
+	} else {
+		prompt, buildErr := buildPrompt(request, evidence)
+		if buildErr != nil {
+			return investigation.Result{}, fmt.Errorf("build investigation prompt: %w", buildErr)
+		}
+		responseText, err = investigator.model.Generate(ctx, prompt)
 	}
-	responseText, err := investigator.model.Generate(ctx, prompt)
 	if err != nil {
 		return investigation.Result{}, fmt.Errorf("generate investigation response: %w", err)
 	}
@@ -106,7 +152,7 @@ type promptImpact struct {
 	Path    []string `json:"path"`
 }
 
-func buildPrompt(request investigation.Request, evidence investigation.Evidence) (string, error) {
+func buildEvidenceUserPrompt(request investigation.Request, evidence investigation.Evidence) (string, error) {
 	impacts := append([]investigation.Impact(nil), evidence.Impacts...)
 	sort.Slice(impacts, func(i, j int) bool {
 		if impacts[i].Depth != impacts[j].Depth {
@@ -137,7 +183,15 @@ func buildPrompt(request investigation.Request, evidence investigation.Evidence)
 	if err != nil {
 		return "", err
 	}
-	return promptInstructions + "\n\nRequest and deterministic evidence (JSON):\n" + string(encoded), nil
+	return "Request and deterministic evidence (JSON):\n" + string(encoded), nil
+}
+
+func buildPrompt(request investigation.Request, evidence investigation.Evidence) (string, error) {
+	userContent, err := buildEvidenceUserPrompt(request, evidence)
+	if err != nil {
+		return "", err
+	}
+	return promptInstructions + "\n\n" + userContent, nil
 }
 
 type modelResponse struct {
