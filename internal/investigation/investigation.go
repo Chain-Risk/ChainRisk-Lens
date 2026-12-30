@@ -8,6 +8,7 @@ import (
 
 	"github.com/Chain-Risk/chainrisk-lens/internal/analysis"
 	"github.com/Chain-Risk/chainrisk-lens/internal/graph"
+	"github.com/Chain-Risk/chainrisk-lens/internal/sbom"
 )
 
 // Component is component metadata included in deterministic evidence.
@@ -15,6 +16,9 @@ type Component struct {
 	BOMRef  string
 	Name    string
 	Version string
+	Group   string
+	PURL    string
+	Scope   string
 }
 
 // Impact is a potentially affected dependent and its shortest path from Target.
@@ -26,12 +30,21 @@ type Impact struct {
 	Path    []string
 }
 
+// Vulnerability is grounded vulnerability metadata supplied alongside an SBOM.
+type Vulnerability struct {
+	ID          string
+	Severity    string
+	Description string
+	Affects     []string
+}
+
 // Evidence contains deterministic facts from the security analysis.
 type Evidence struct {
-	Target   Component
-	Impacts  []Impact
-	MaxDepth int
-	Cycle    bool
+	Target          Component
+	Impacts         []Impact
+	MaxDepth        int
+	Cycle           bool
+	Vulnerabilities []Vulnerability
 }
 
 // FromAnalysis copies deterministic analysis facts into the investigation
@@ -71,6 +84,54 @@ func FromAnalysis(result analysis.Analysis) (Evidence, error) {
 	})
 	if err := evidence.Validate(); err != nil {
 		return Evidence{}, fmt.Errorf("invalid analysis evidence: %w", err)
+	}
+	return evidence, nil
+}
+
+// FromAnalysisWithVulns enriches deterministic analysis evidence with only
+// those SBOM vulnerabilities affecting the target or a reachable impacted ref.
+func FromAnalysisWithVulns(result analysis.Analysis, vulns []sbom.Vulnerability) (Evidence, error) {
+	evidence, err := FromAnalysis(result)
+	if err != nil {
+		return Evidence{}, err
+	}
+	if len(vulns) == 0 {
+		return evidence, nil
+	}
+	knownRefs := make(map[string]struct{}, len(evidence.Impacts)+1)
+	knownRefs[evidence.Target.BOMRef] = struct{}{}
+	for _, imp := range evidence.Impacts {
+		knownRefs[imp.BOMRef] = struct{}{}
+	}
+
+	matched := make([]Vulnerability, 0, len(vulns))
+	for _, v := range vulns {
+		id := strings.TrimSpace(v.ID)
+		if id == "" {
+			continue
+		}
+		var relevant []string
+		for _, ref := range v.Affects {
+			if _, ok := knownRefs[ref]; ok {
+				relevant = append(relevant, ref)
+			}
+		}
+		if len(relevant) == 0 {
+			continue
+		}
+		sort.Strings(relevant)
+		matched = append(matched, Vulnerability{
+			ID:          id,
+			Severity:    v.Severity,
+			Description: v.Description,
+			Affects:     relevant,
+		})
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].ID < matched[j].ID
+	})
+	if len(matched) > 0 {
+		evidence.Vulnerabilities = matched
 	}
 	return evidence, nil
 }
@@ -149,12 +210,15 @@ type Finding struct {
 	Evidence  []EvidenceRef
 }
 
-// EvidenceRef identifies supplied components relevant to a finding.
+// EvidenceRef identifies supplied components and optional vulnerability IDs
+// relevant to a finding.
 type EvidenceRef struct {
 	BOMRefs []string
+	CVEIDs  []string
 }
 
-// Validate ensures each finding cites only components present in the supplied evidence.
+// Validate ensures each finding cites only components and vulnerability IDs
+// present in the supplied evidence.
 func (result Result) Validate(evidence Evidence) error {
 	if err := evidence.Validate(); err != nil {
 		return fmt.Errorf("invalid supplied evidence: %w", err)
@@ -164,6 +228,11 @@ func (result Result) Validate(evidence Evidence) error {
 	knownBOMRefs[evidence.Target.BOMRef] = struct{}{}
 	for _, impact := range evidence.Impacts {
 		knownBOMRefs[impact.BOMRef] = struct{}{}
+	}
+
+	knownVulns := make(map[string]struct{}, len(evidence.Vulnerabilities))
+	for _, v := range evidence.Vulnerabilities {
+		knownVulns[v.ID] = struct{}{}
 	}
 
 	for index, finding := range result.Findings {
@@ -182,6 +251,11 @@ func (result Result) Validate(evidence Evidence) error {
 					return fmt.Errorf("finding %d references BOM-REF %q not present in supplied evidence", index, bomRef)
 				}
 			}
+			for _, cveID := range reference.CVEIDs {
+				if _, exists := knownVulns[cveID]; !exists {
+					return fmt.Errorf("finding %d references vulnerability ID %q not present in supplied evidence", index, cveID)
+				}
+			}
 		}
 	}
 	return nil
@@ -193,5 +267,12 @@ type Investigator interface {
 }
 
 func componentFromNode(node graph.Node) Component {
-	return Component{BOMRef: node.BOMRef, Name: node.Name, Version: node.Version}
+	return Component{
+		BOMRef:  node.BOMRef,
+		Name:    node.Name,
+		Version: node.Version,
+		Group:   node.Group,
+		PURL:    node.PURL,
+		Scope:   node.Scope,
+	}
 }

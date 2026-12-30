@@ -56,6 +56,42 @@ const investigationSchemaJSON = `{
   "additionalProperties": false
 }`
 
+// investigationVulnSchemaJSON extends investigationSchemaJSON with required
+// cveIds arrays when grounded vulnerability evidence is supplied.
+const investigationVulnSchemaJSON = `{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "statement": {"type": "string"},
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bomRefs": {"type": "array", "items": {"type": "string"}},
+                "cveIds": {"type": "array", "items": {"type": "string"}}
+              },
+              "required": ["bomRefs", "cveIds"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["statement", "evidence"],
+        "additionalProperties": false
+      }
+    },
+    "uncertainty": {"type": "array", "items": {"type": "string"}},
+    "nextSteps": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["summary", "findings", "uncertainty", "nextSteps"],
+  "additionalProperties": false
+}`
+
 // geminiInvestigationSchemaJSON omits additionalProperties for broad
 // compatibility with Gemini's OpenAPI-subset responseSchema validator.
 // Strict unknown-field rejection is still enforced by decodeResult.

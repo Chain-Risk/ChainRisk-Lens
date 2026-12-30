@@ -159,8 +159,11 @@ chainrisk-lens investigate testdata/minimal-cyclonedx.json \
 | `--root-dir <dir>` | *(unset)* | Confine input reads and `--output` writes to `<dir>` using `os.Root`. |
 | `--no-follow` | `false` | Refuse to follow symlinks on input files (`O_NOFOLLOW` on Unix; documented Lstat fallback on non-Unix). |
 | `--max-file-size <bytes>` | `67108864` (64 MiB) | Maximum input byte size (`0` uses default). |
+| `--allow-dangling` | `false` | Skip unresolved dependency refs instead of failing (reports `danglingSkipped` in JSON). |
 | `--no-color` | `false` | Disable colored output (also respects non-empty `NO_COLOR`). |
 | `--question <text>` | *(required once)* | `investigate`: question to answer from validated evidence. |
+| `--format human\|json\|markdown` | `human` | `investigate`: output format (`json` uses `"schemaVersion": "v1"`; `markdown` emits PR-ready tables). |
+| `--max-prompt-impacts <N>` | `50` | `investigate`: maximum impacted dependents embedded in the prompt (preserves context budget). |
 | `--provider <name>` | `ollama` | `investigate`: `ollama`\|`local`, `openai`\|`gpt`, `grok`, `claude`, `gemini`, or `openai-compat` (`vllm`/`llamacpp`). |
 | `--model <tag>` | provider default | `investigate`: model identifier for the selected provider (`gemma4:e2b` for Ollama). |
 | `--api-url <url>` | provider default | `investigate`: base URL override (required for `openai-compat`; `https://` required for non-loopback). |

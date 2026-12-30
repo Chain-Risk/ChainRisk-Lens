@@ -48,6 +48,7 @@ const (
 	schemaVersion        = "v1"
 	formatHuman          = "human"
 	formatJSON           = "json"
+	formatMarkdown       = "markdown"
 	defaultOllamaBaseURL = "http://localhost:11434"
 	defaultOllamaModel   = "gemma4:e2b"
 )
@@ -195,11 +196,12 @@ func runWithProviderIO(ctx context.Context, args []string, stdin io.Reader, outp
 }
 
 type commonIOOptions struct {
-	rootDir      string
-	noFollow     bool
-	maxFileBytes int64
-	outputPath   string
-	noColor      bool
+	rootDir       string
+	noFollow      bool
+	allowDangling bool
+	maxFileBytes  int64
+	outputPath    string
+	noColor       bool
 }
 
 func (o commonIOOptions) parseOptions() sbom.ParseOptions {
@@ -247,7 +249,7 @@ func runAnalyzeWithIO(args []string, stdin io.Reader, output io.Writer) error {
 		return fmt.Errorf("parse SBOM %s: %w", sanitize.Terminal(opts.sbomPath), err)
 	}
 
-	dependencyGraph, err := graph.New(document)
+	dependencyGraph, err := graph.NewWithOptions(document, graph.Options{AllowDangling: opts.io.allowDangling})
 	if err != nil {
 		return fmt.Errorf("build dependency graph: %w", err)
 	}
@@ -259,27 +261,30 @@ func runAnalyzeWithIO(args []string, stdin io.Reader, output io.Writer) error {
 
 	var data []byte
 	if opts.outputFormat == formatJSON {
-		report, err := formatJSONReport(result)
-		if err != nil {
-			return err
+		report, fmtErr := formatJSONReport(result)
+		if fmtErr != nil {
+			return fmtErr
+		}
+		if dependencyGraph.DanglingCount() > 0 {
+			report.DanglingSkipped = dependencyGraph.DanglingCount()
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
-		if err := enc.Encode(report); err != nil {
-			return fmt.Errorf("write analysis report: %w", err)
+		if encErr := enc.Encode(report); encErr != nil {
+			return fmt.Errorf("write analysis report: %w", encErr)
 		}
 		data = buf.Bytes()
 	} else {
-		report, err := formatReport(result)
-		if err != nil {
-			return err
+		report, fmtErr := formatReport(result)
+		if fmtErr != nil {
+			return fmtErr
 		}
 		data = []byte(report)
 	}
 
-	if err := writeReportOutput(output, data, opts.io); err != nil {
-		return fmt.Errorf("write analysis report: %w", err)
+	if writeErr := writeReportOutput(output, data, opts.io); writeErr != nil {
+		return fmt.Errorf("write analysis report: %w", writeErr)
 	}
 
 	if opts.hasFailOnImpact && len(result.Impacts) >= opts.failOnImpact {
@@ -300,7 +305,7 @@ func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, o
 		return fmt.Errorf("parse SBOM %s: %w", sanitize.Terminal(options.sbomPath), err)
 	}
 
-	dependencyGraph, err := graph.New(document)
+	dependencyGraph, err := graph.NewWithOptions(document, graph.Options{AllowDangling: options.io.allowDangling})
 	if err != nil {
 		return fmt.Errorf("build dependency graph: %w", err)
 	}
@@ -308,7 +313,7 @@ func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, o
 	if err != nil {
 		return fmt.Errorf("analyze target %s: %w", sanitize.Terminal(options.targetBOMRef), err)
 	}
-	evidence, err := investigation.FromAnalysis(analysisResult)
+	evidence, err := investigation.FromAnalysisWithVulns(analysisResult, document.Vulnerabilities)
 	if err != nil {
 		return fmt.Errorf("build investigation evidence: %w", err)
 	}
@@ -322,19 +327,38 @@ func runInvestigateWithIO(ctx context.Context, args []string, stdin io.Reader, o
 	if investigator == nil {
 		return errors.New("investigator factory returned nil")
 	}
+	if options.maxPromptImpacts > 0 {
+		if setter, ok := investigator.(*agent.Investigator); ok {
+			setter.SetMaxPromptImpacts(options.maxPromptImpacts)
+		}
+	}
 
 	request := investigation.Request{Question: options.question}
 	result, err := investigator.Investigate(ctx, request, evidence)
 	if err != nil {
 		return fmt.Errorf("investigate target %s: %w", sanitize.Terminal(options.targetBOMRef), err)
 	}
-	if err := result.Validate(evidence); err != nil {
-		return fmt.Errorf("validate investigation result: %w", err)
+	if valErr := result.Validate(evidence); valErr != nil {
+		return fmt.Errorf("validate investigation result: %w", valErr)
 	}
 
-	report := formatInvestigationReport(request, evidence.Target, result)
-	if err := writeReportOutput(output, []byte(report), options.io); err != nil {
-		return fmt.Errorf("write investigation report: %w", err)
+	var data []byte
+	switch options.outputFormat {
+	case formatJSON:
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if encErr := enc.Encode(formatInvestigationJSONReport(request, evidence.Target, result)); encErr != nil {
+			return fmt.Errorf("encode investigation report: %w", encErr)
+		}
+		data = buf.Bytes()
+	case formatMarkdown:
+		data = []byte(formatInvestigationMarkdownReport(request, evidence.Target, result))
+	default:
+		data = []byte(formatInvestigationReport(request, evidence.Target, result))
+	}
+	if writeErr := writeReportOutput(output, data, options.io); writeErr != nil {
+		return fmt.Errorf("write investigation report: %w", writeErr)
 	}
 	return nil
 }
@@ -381,12 +405,14 @@ type analyzeOptions struct {
 }
 
 type investigateOptions struct {
-	sbomPath     string
-	targetBOMRef string
-	question     string
-	primary      agent.ProviderConfig
-	fallback     *agent.ProviderConfig
-	io           commonIOOptions
+	sbomPath         string
+	targetBOMRef     string
+	question         string
+	outputFormat     string
+	maxPromptImpacts int
+	primary          agent.ProviderConfig
+	fallback         *agent.ProviderConfig
+	io               commonIOOptions
 }
 
 func parseFlagValue(args []string, i int, name string, provided *bool, errMsg string) (string, int, error) {
@@ -417,6 +443,9 @@ func parseCommonIOFlag(args []string, i int, opts *commonIOOptions, seen map[str
 		return true, i, nil
 	case arg == "--no-follow":
 		opts.noFollow = true
+		return true, i, nil
+	case arg == "--allow-dangling":
+		opts.allowDangling = true
 		return true, i, nil
 	case arg == "--root-dir" || strings.HasPrefix(arg, "--root-dir="):
 		p := seen["root-dir"]
@@ -462,6 +491,7 @@ func parseCommonIOFlag(args []string, i int, opts *commonIOOptions, seen map[str
 
 func parseInvestigateArgs(args []string) (investigateOptions, error) {
 	options := investigateOptions{
+		outputFormat: formatHuman,
 		primary: agent.ProviderConfig{
 			Provider: agent.ProviderOllama,
 		},
@@ -614,6 +644,33 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 				options.primary.MaxTokens = n
 				i = ni
 				continue
+			case arg == "--format" || strings.HasPrefix(arg, "--format="):
+				p := seen["format"]
+				val, ni, err := parseFlagValue(args, i, "--format", &p, "--format requires a value: human, json, or markdown")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["format"] = true
+				if val == "" {
+					return investigateOptions{}, usageErrorf("--format requires a value: human, json, or markdown")
+				}
+				options.outputFormat = val
+				i = ni
+				continue
+			case arg == "--max-prompt-impacts" || strings.HasPrefix(arg, "--max-prompt-impacts="):
+				p := seen["max-prompt-impacts"]
+				val, ni, err := parseFlagValue(args, i, "--max-prompt-impacts", &p, "--max-prompt-impacts requires a positive integer")
+				if err != nil {
+					return investigateOptions{}, err
+				}
+				seen["max-prompt-impacts"] = true
+				n, err := strconv.Atoi(val)
+				if err != nil || n <= 0 {
+					return investigateOptions{}, usageErrorf("--max-prompt-impacts must be a positive integer")
+				}
+				options.maxPromptImpacts = n
+				i = ni
+				continue
 			case arg == "--fallback-provider" || strings.HasPrefix(arg, "--fallback-provider="):
 				p := seen["fallback-provider"]
 				val, ni, err := parseFlagValue(args, i, "--fallback-provider", &p, "--fallback-provider requires a provider name")
@@ -693,6 +750,9 @@ func parseInvestigateArgs(args []string) (investigateOptions, error) {
 	}
 	if !seen["question"] {
 		return investigateOptions{}, usageErrorf("missing required --question <question>")
+	}
+	if options.outputFormat != formatHuman && options.outputFormat != formatJSON && options.outputFormat != formatMarkdown {
+		return investigateOptions{}, usageErrorf("unsupported output format %q (want human, json, or markdown)", options.outputFormat)
 	}
 	if apiURLSet && ollamaURLSet {
 		return investigateOptions{}, usageErrorf("specify only one of --api-url or --ollama-url")
@@ -848,12 +908,19 @@ func formatInvestigationReport(request investigation.Request, target investigati
 		for index, finding := range result.Findings {
 			fmt.Fprintf(&report, "  %d. %s\n", index+1, sanitize.Terminal(finding.Statement))
 			var bomRefs []string
+			var cveIDs []string
 			for _, evidenceRef := range finding.Evidence {
 				for _, ref := range evidenceRef.BOMRefs {
 					bomRefs = append(bomRefs, sanitize.Terminal(ref))
 				}
+				for _, id := range evidenceRef.CVEIDs {
+					cveIDs = append(cveIDs, sanitize.Terminal(id))
+				}
 			}
 			fmt.Fprintf(&report, "     Evidence: %s\n", strings.Join(bomRefs, ", "))
+			if len(cveIDs) > 0 {
+				fmt.Fprintf(&report, "     Vulnerabilities: %s\n", strings.Join(cveIDs, ", "))
+			}
 		}
 	}
 
@@ -864,6 +931,108 @@ func formatInvestigationReport(request investigation.Request, target investigati
 	fmt.Fprintln(&report, "Next Steps:")
 	writeReportList(&report, result.NextSteps)
 	return report.String()
+}
+
+type investigationJSONReport struct {
+	SchemaVersion string                     `json:"schemaVersion"`
+	Question      string                     `json:"question"`
+	Target        jsonComponent              `json:"target"`
+	Summary       string                     `json:"summary"`
+	Findings      []investigationJSONFinding `json:"findings"`
+	Uncertainty   []string                   `json:"uncertainty"`
+	NextSteps     []string                   `json:"nextSteps"`
+}
+
+type investigationJSONFinding struct {
+	Statement string                 `json:"statement"`
+	Evidence  []investigationJSONRef `json:"evidence"`
+}
+
+type investigationJSONRef struct {
+	BOMRefs []string `json:"bomRefs"`
+	CVEIDs  []string `json:"cveIds,omitempty"`
+}
+
+func formatInvestigationJSONReport(request investigation.Request, target investigation.Component, result investigation.Result) investigationJSONReport {
+	findings := make([]investigationJSONFinding, 0, len(result.Findings))
+	for _, f := range result.Findings {
+		refs := make([]investigationJSONRef, 0, len(f.Evidence))
+		for _, r := range f.Evidence {
+			refs = append(refs, investigationJSONRef{
+				BOMRefs: append([]string(nil), r.BOMRefs...),
+				CVEIDs:  append([]string(nil), r.CVEIDs...),
+			})
+		}
+		findings = append(findings, investigationJSONFinding{
+			Statement: f.Statement,
+			Evidence:  refs,
+		})
+	}
+	return investigationJSONReport{
+		SchemaVersion: schemaVersion,
+		Question:      request.Question,
+		Target: jsonComponent{
+			BOMRef:  target.BOMRef,
+			Name:    target.Name,
+			Version: target.Version,
+		},
+		Summary:     result.Summary,
+		Findings:    findings,
+		Uncertainty: append([]string{}, result.Uncertainty...),
+		NextSteps:   append([]string{}, result.NextSteps...),
+	}
+}
+
+func formatInvestigationMarkdownReport(request investigation.Request, target investigation.Component, result investigation.Result) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, "## ChainRisk Lens Investigation")
+	fmt.Fprintln(&b)
+	fmt.Fprintf(&b, "**Target:** `%s` (%s)\n\n", sanitize.Terminal(target.BOMRef), sanitize.Terminal(investigationComponentLabel(target)))
+	fmt.Fprintf(&b, "**Question:** %s\n\n", sanitize.Terminal(request.Question))
+	fmt.Fprintf(&b, "### Summary\n%s\n\n", sanitize.Terminal(result.Summary))
+	fmt.Fprintln(&b, "### Findings")
+	if len(result.Findings) == 0 {
+		fmt.Fprintln(&b, "None.")
+	} else {
+		fmt.Fprintln(&b, "| # | Finding | BOM Refs | CVEs |")
+		fmt.Fprintln(&b, "| :--- | :--- | :--- | :--- |")
+		for i, f := range result.Findings {
+			var refs, cves []string
+			for _, ref := range f.Evidence {
+				for _, r := range ref.BOMRefs {
+					refs = append(refs, "`"+sanitize.Terminal(r)+"`")
+				}
+				for _, id := range ref.CVEIDs {
+					cves = append(cves, "`"+sanitize.Terminal(id)+"`")
+				}
+			}
+			cveCell := "—"
+			if len(cves) > 0 {
+				cveCell = strings.Join(cves, ", ")
+			}
+			stmt := strings.ReplaceAll(sanitize.Terminal(f.Statement), "|", "\\|")
+			fmt.Fprintf(&b, "| %d | %s | %s | %s |\n", i+1, stmt, strings.Join(refs, ", "), cveCell)
+		}
+	}
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "### Uncertainty")
+	if len(result.Uncertainty) == 0 {
+		fmt.Fprintln(&b, "- None.")
+	} else {
+		for _, item := range result.Uncertainty {
+			fmt.Fprintf(&b, "- %s\n", sanitize.Terminal(item))
+		}
+	}
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, "### Next Steps")
+	if len(result.NextSteps) == 0 {
+		fmt.Fprintln(&b, "- None.")
+	} else {
+		for _, item := range result.NextSteps {
+			fmt.Fprintf(&b, "- %s\n", sanitize.Terminal(item))
+		}
+	}
+	return b.String()
 }
 
 func writeReportList(report *strings.Builder, items []string) {
@@ -890,11 +1059,12 @@ func investigationComponentLabel(component investigation.Component) string {
 }
 
 type jsonReport struct {
-	SchemaVersion string        `json:"schemaVersion"`
-	Target        jsonComponent `json:"target"`
-	Impacts       []jsonImpact  `json:"impacts"`
-	MaxDepth      int           `json:"maxDepth"`
-	Cycle         bool          `json:"cycle"`
+	SchemaVersion   string        `json:"schemaVersion"`
+	Target          jsonComponent `json:"target"`
+	Impacts         []jsonImpact  `json:"impacts"`
+	MaxDepth        int           `json:"maxDepth"`
+	Cycle           bool          `json:"cycle"`
+	DanglingSkipped int           `json:"danglingSkipped,omitempty"`
 }
 
 type jsonComponent struct {
@@ -1044,11 +1214,14 @@ Options (analyze / investigate):
   --output=<path>              Write report atomically to <path> (refuses symlinks), or '-' for stdout
   --root-dir=<dir>             Confine input/output paths to <dir> (relative path required)
   --no-follow                  Refuse to follow symlinks on input files
+  --allow-dangling             Skip unresolved dependency refs instead of failing
   --max-file-size=<bytes>      Maximum input size in bytes (default: 67108864 / 64 MiB)
   --no-color                   Disable colored output (also respects NO_COLOR)
 
 Options (investigate):
   --question=<text>            Investigation question (required once)
+  --format=<human|json|markdown> Output format for investigate (default: human)
+  --max-prompt-impacts=<N>     Maximum impacted dependents included in the prompt (default: 50)
   --provider=<name>            AI backend: ollama|local (default), openai|gpt, grok, claude, gemini, openai-compat
   --model=<tag>                Model identifier for the selected provider
   --api-url=<url>              Base URL override (required for openai-compat; https required for non-loopback)

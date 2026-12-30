@@ -12,18 +12,34 @@ type Node struct {
 	BOMRef  string
 	Name    string
 	Version string
+	Group   string
+	PURL    string
+	CPE     string
+	Scope   string
+}
+
+// Options configures dependency graph construction behavior.
+type Options struct {
+	AllowDangling bool
 }
 
 // Graph stores component metadata and both directions of dependency edges.
 type Graph struct {
-	nodes   map[string]Node
-	forward map[string][]string
-	reverse map[string][]string
+	nodes         map[string]Node
+	forward       map[string][]string
+	reverse       map[string][]string
+	danglingCount int
 }
 
-// New builds a graph from an SBOM, rejecting ambiguous or unresolved references.
+// New builds a strict graph from an SBOM, rejecting ambiguous or unresolved references.
 func New(document sbom.SBOM) (*Graph, error) {
-	graph := &Graph{
+	return NewWithOptions(document, Options{})
+}
+
+// NewWithOptions builds a graph from an SBOM. When opts.AllowDangling is true,
+// unresolved dependency refs are skipped and counted instead of failing.
+func NewWithOptions(document sbom.SBOM, opts Options) (*Graph, error) {
+	g := &Graph{
 		nodes:   make(map[string]Node, len(document.Components)),
 		forward: make(map[string][]string, len(document.Components)),
 		reverse: make(map[string][]string, len(document.Components)),
@@ -33,24 +49,40 @@ func New(document sbom.SBOM) (*Graph, error) {
 		if component.BOMRef == "" {
 			return nil, fmt.Errorf("component %q has an empty bom-ref", component.Name)
 		}
-		if _, exists := graph.nodes[component.BOMRef]; exists {
+		if _, exists := g.nodes[component.BOMRef]; exists {
 			return nil, fmt.Errorf("duplicate bom-ref %q", component.BOMRef)
 		}
 
-		node := Node{BOMRef: component.BOMRef, Name: component.Name, Version: component.Version}
-		graph.nodes[node.BOMRef] = node
-		graph.forward[node.BOMRef] = nil
-		graph.reverse[node.BOMRef] = nil
+		node := Node{
+			BOMRef:  component.BOMRef,
+			Name:    component.Name,
+			Version: component.Version,
+			Group:   component.Group,
+			PURL:    component.PURL,
+			CPE:     component.CPE,
+			Scope:   component.Scope,
+		}
+		g.nodes[node.BOMRef] = node
+		g.forward[node.BOMRef] = nil
+		g.reverse[node.BOMRef] = nil
 	}
 
 	forwardSeen := make(map[string]map[string]struct{}, len(document.Components))
 	for _, dependency := range document.Dependencies {
-		if _, exists := graph.nodes[dependency.Ref]; !exists {
+		if _, exists := g.nodes[dependency.Ref]; !exists {
+			if opts.AllowDangling {
+				g.danglingCount++
+				continue
+			}
 			return nil, fmt.Errorf("dependency ref %q does not match a component bom-ref", dependency.Ref)
 		}
 
 		for _, dependencyRef := range dependency.DependsOn {
-			if _, exists := graph.nodes[dependencyRef]; !exists {
+			if _, exists := g.nodes[dependencyRef]; !exists {
+				if opts.AllowDangling {
+					g.danglingCount++
+					continue
+				}
 				return nil, fmt.Errorf("dependency %q of %q does not match a component bom-ref", dependencyRef, dependency.Ref)
 			}
 
@@ -61,18 +93,27 @@ func New(document sbom.SBOM) (*Graph, error) {
 				continue
 			}
 			forwardSeen[dependency.Ref][dependencyRef] = struct{}{}
-			graph.forward[dependency.Ref] = append(graph.forward[dependency.Ref], dependencyRef)
-			graph.reverse[dependencyRef] = append(graph.reverse[dependencyRef], dependency.Ref)
+			g.forward[dependency.Ref] = append(g.forward[dependency.Ref], dependencyRef)
+			g.reverse[dependencyRef] = append(g.reverse[dependencyRef], dependency.Ref)
 		}
 	}
 
-	for _, refs := range graph.forward {
+	for _, refs := range g.forward {
 		sort.Strings(refs)
 	}
-	for _, refs := range graph.reverse {
+	for _, refs := range g.reverse {
 		sort.Strings(refs)
 	}
-	return graph, nil
+	return g, nil
+}
+
+// DanglingCount returns the number of unresolved dependency references skipped
+// when built with Options{AllowDangling: true}.
+func (graph *Graph) DanglingCount() int {
+	if graph == nil {
+		return 0
+	}
+	return graph.danglingCount
 }
 
 // Lookup returns the component identified by bomRef.
